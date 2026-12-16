@@ -122,19 +122,19 @@ impl Tray {
 
     /// Push poller results into the status line and checkbox states.
     pub fn set_status(&self, status: Option<&Status>, tray_autostart: bool) {
-        let _ = self.status_item.set_text(next_break_text(status));
+        self.status_item.set_text(next_break_text(status));
         if let Some(status) = status {
-            let _ = self.enable_item.set_checked(status.enabled);
+            self.enable_item.set_checked(status.enabled);
         }
-        let _ = self.tray_autostart_item.set_checked(tray_autostart);
+        self.tray_autostart_item.set_checked(tray_autostart);
     }
 
     pub fn set_enable_checked(&self, checked: bool) {
-        let _ = self.enable_item.set_checked(checked);
+        self.enable_item.set_checked(checked);
     }
 
     pub fn set_daemon_autostart_checked(&self, checked: bool) {
-        let _ = self.daemon_autostart_item.set_checked(checked);
+        self.daemon_autostart_item.set_checked(checked);
     }
 
     /// Drain pending menu clicks. Must run on the tao main thread.

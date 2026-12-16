@@ -109,12 +109,12 @@ pub(crate) fn maintain_autostart(config: &stretchlock_core::config::Config) {
     // paths containing spaces.
     let exe_path = std::env::current_exe().ok().and_then(|path| {
         let path = path.display().to_string().replace('/', "\\");
-        path.contains('"')
-            .then(|| {
-                log::warn!("executable path contains a quote; not writing autostart value");
-                None::<String>
-            })
-            .unwrap_or_else(|| Some(format!("\"{path}\" --daemon")))
+        if path.contains('"') {
+            log::warn!("executable path contains a quote; not writing autostart value");
+            None
+        } else {
+            Some(format!("\"{path}\" --daemon"))
+        }
     });
     if let Err(err) =
         autostart::set_run_key(VALUE_NAME, config.autostart_daemon, exe_path.as_deref())

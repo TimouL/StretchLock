@@ -647,20 +647,21 @@ fn box_blur_line(line: &mut [u32], scratch: &mut [u32], radius: usize) {
         sum_g[i + 1] = sum_g[i] + ((value >> 8) & 0xFF);
         sum_r[i + 1] = sum_r[i] + ((value >> 16) & 0xFF);
     }
-    for i in 0..len {
+    for (i, slot) in scratch.iter_mut().enumerate().take(len) {
         let start = i.saturating_sub(radius);
         let end = (i + radius + 1).min(len);
         let n = (end - start) as u32;
         let b = (sum_b[end] - sum_b[start]) / n;
         let g = (sum_g[end] - sum_g[start]) / n;
         let r = (sum_r[end] - sum_r[start]) / n;
-        scratch[i] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        *slot = 0xFF00_0000 | (r << 16) | (g << 8) | b;
     }
     line.copy_from_slice(&scratch[..len]);
 }
 
 
 /// Soft radial glow blob for the aurora background.
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_glow_blob(
     pixels: &mut [u32],
     w: u32,
@@ -735,7 +736,7 @@ unsafe fn paint(hwnd: HWND) {
     let key = hwnd.0 as isize;
     let mut targets = WINDOW_TARGETS.lock();
     let map = targets.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&key) {
+    if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(key) {
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -758,14 +759,11 @@ unsafe fn paint(hwnd: HWND) {
         let Ok(target) = factory.CreateHwndRenderTarget(&props, &hwnd_props) else {
             return;
         };
-        map.insert(
-            key,
-            WindowTarget {
-                target,
-                capture_bitmap: None,
-                capture_version: 0,
-            },
-        );
+        entry.insert(WindowTarget {
+            target,
+            capture_bitmap: None,
+            capture_version: 0,
+        });
     }
     let wt = map.get_mut(&key).unwrap();
     let target = wt.target.clone();
@@ -776,13 +774,13 @@ unsafe fn paint(hwnd: HWND) {
         wt.capture_bitmap = rebuild_capture_bitmap(&target);
     }
 
-    let _ = target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let _ = target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
     target.BeginDraw();
 
     let bg = d2d_color(11, 9, 19, 1.0);
-    let _ = target.Clear(Some(&bg));
+    target.Clear(Some(&bg));
     if let Some(bmp) = &wt.capture_bitmap {
         if let Some(capture) = CAPTURE.lock().clone() {
             let mut win = RECT::default();
@@ -799,7 +797,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: width as f32,
                 bottom: height as f32,
             };
-            let _ = target.DrawBitmap(
+            target.DrawBitmap(
                 Some(bmp),
                 Some(&dest),
                 1.0,
@@ -836,10 +834,10 @@ unsafe fn paint(hwnd: HWND) {
             radiusY: 18.0 * scale,
         };
         if let Some(glass) = solid_brush(&target, 255, 255, 255, 0.08) {
-            let _ = target.FillRoundedRectangle(&rr, Some(&glass));
+            target.FillRoundedRectangle(&rr, Some(&glass));
         }
         if let Some(border) = solid_brush(&target, 255, 255, 255, 0.12) {
-            let _ = target.DrawRoundedRectangle(&rr, Some(&border), 1.0, None);
+            target.DrawRoundedRectangle(&rr, Some(&border), 1.0, None);
         }
         if let Some(fmt) = text_format(&write, w!("Segoe UI"), bubble_font, DWRITE_FONT_WEIGHT_NORMAL, true, true) {
             if let Some(white) = solid_brush(&target, 255, 255, 255, 1.0) {
@@ -931,15 +929,15 @@ unsafe fn paint(hwnd: HWND) {
             radiusY: field_h / 2.0,
         };
         if let Some(glass) = solid_brush(&target, 255, 255, 255, 0.10) {
-            let _ = target.FillRoundedRectangle(&field_rr, Some(&glass));
+            target.FillRoundedRectangle(&field_rr, Some(&glass));
         }
         // 边框：聚焦时强调渐变，未聚焦时白 15%
         if typed {
             if let Some(edge) = aurora_gradient_brush(&target, cx, cursor + field_h / 2.0, field_w / 2.0) {
-                let _ = target.DrawRoundedRectangle(&field_rr, Some(&edge), 1.5 * scale, None);
+                target.DrawRoundedRectangle(&field_rr, Some(&edge), 1.5 * scale, None);
             }
         } else if let Some(edge) = solid_brush(&target, 255, 255, 255, 0.15) {
-            let _ = target.DrawRoundedRectangle(&field_rr, Some(&edge), 1.0, None);
+            target.DrawRoundedRectangle(&field_rr, Some(&edge), 1.0, None);
         }
 
         // 锁图标：锁环 + 锁体，整体垂直居中于胶囊
@@ -953,7 +951,7 @@ unsafe fn paint(hwnd: HWND) {
                 radiusX: lr,
                 radiusY: lr,
             };
-            let _ = target.DrawEllipse(&lock_ring, Some(&lock), 1.5 * scale, None);
+            target.DrawEllipse(&lock_ring, Some(&lock), 1.5 * scale, None);
             let lock_body = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: lx - lr - 1.0 * scale,
@@ -964,7 +962,7 @@ unsafe fn paint(hwnd: HWND) {
                 radiusX: 3.0 * scale,
                 radiusY: 3.0 * scale,
             };
-            let _ = target.FillRoundedRectangle(&lock_body, Some(&lock));
+            target.FillRoundedRectangle(&lock_body, Some(&lock));
         }
 
         // 输入文字 / placeholder
@@ -1014,7 +1012,7 @@ unsafe fn paint(hwnd: HWND) {
             radiusY: (btn.bottom - btn.top) as f32 / 2.0,
         };
         if let Some(fill) = solid_brush(&target, 167, 139, 250, 1.0) {
-            let _ = target.FillRoundedRectangle(&btn_rr, Some(&fill));
+            target.FillRoundedRectangle(&btn_rr, Some(&fill));
         }
         if let Some(fmt) = text_format(&write, w!("Segoe UI"), 20.0 * scale, DWRITE_FONT_WEIGHT_NORMAL, true, true) {
             if let Some(tc) = solid_brush(&target, 34, 20, 54, 1.0) {
@@ -1158,7 +1156,7 @@ unsafe fn draw_text_d2d(
     if wide.is_empty() {
         return;
     }
-    let _ = target.DrawText(
+    target.DrawText(
         &wide,
         Some(format),
         rect,
@@ -1232,10 +1230,10 @@ unsafe fn draw_mascot_d2d(
         radiusY: r,
     };
     if let Some(glass) = solid_brush(target, 255, 255, 255, 0.10) {
-        let _ = target.FillEllipse(&circle, Some(&glass));
+        target.FillEllipse(&circle, Some(&glass));
     }
     if let Some(border) = solid_brush(target, 255, 255, 255, 0.16) {
-        let _ = target.DrawEllipse(&circle, Some(&border), 1.0, None);
+        target.DrawEllipse(&circle, Some(&border), 1.0, None);
     }
 
     // 公仔缩到圆直径 88%，且按动画实际宽高比显示（不变形）
@@ -1271,7 +1269,7 @@ unsafe fn draw_mascot_d2d(
         ow * 4,
         &props,
     ) {
-        let _ = target.DrawBitmap(
+        target.DrawBitmap(
             Some(&bmp),
             Some(&dest),
             1.0,
@@ -1298,7 +1296,7 @@ unsafe fn draw_ring_d2d(
             radiusX: radius,
             radiusY: radius,
         };
-        let _ = target.DrawEllipse(&e, Some(&track), thickness, stroke.as_ref());
+        target.DrawEllipse(&e, Some(&track), thickness, stroke.as_ref());
     }
     let frac = fraction.clamp(0.0, 1.0);
     if frac <= 0.001 {
@@ -1311,7 +1309,7 @@ unsafe fn draw_ring_d2d(
                 radiusX: radius,
                 radiusY: radius,
             };
-            let _ = target.DrawEllipse(&e, Some(&grad), thickness, stroke.as_ref());
+            target.DrawEllipse(&e, Some(&grad), thickness, stroke.as_ref());
         } else if let Ok(path) = factory.CreatePathGeometry() {
             if let Ok(sink) = path.Open() {
                 let from = -std::f32::consts::FRAC_PI_2;
@@ -1342,7 +1340,7 @@ unsafe fn draw_ring_d2d(
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 let _ = sink.Close();
                 if let Ok(geom) = path.cast::<ID2D1Geometry>() {
-                    let _ = target.DrawGeometry(Some(&geom), Some(&grad), thickness, stroke.as_ref());
+                    target.DrawGeometry(Some(&geom), Some(&grad), thickness, stroke.as_ref());
                 }
             }
         }

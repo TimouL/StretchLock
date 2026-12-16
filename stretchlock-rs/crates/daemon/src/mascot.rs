@@ -347,7 +347,14 @@ fn trim_and_scale(pixels: &[u32], width: u32, height: u32) -> (u32, u32, Vec<u32
                     r += (p >> 16) & 0xFF; g += (p >> 8) & 0xFF; b += p & 0xFF; a += (p >> 24) & 0xFF; n += 1;
                 }
             }
-            if n > 0 { scaled[(y * nw + x) as usize] = (a/n)<<24 | (r/n)<<16 | (g/n)<<8 | (b/n); }
+            if let (Some(aa), Some(rr), Some(gg), Some(bb)) = (
+                a.checked_div(n),
+                r.checked_div(n),
+                g.checked_div(n),
+                b.checked_div(n),
+            ) {
+                scaled[(y * nw + x) as usize] = (aa << 24) | (rr << 16) | (gg << 8) | bb;
+            }
         }
     }
     (nw, nh, scaled)
@@ -568,7 +575,7 @@ fn custom_source() -> Option<Arc<SpriteSource>> {
     built
 }
 
-fn frame_at<'a>(src: &'a SpriteSource, seconds: f32) -> Option<&'a Frame> {
+fn frame_at(src: &SpriteSource, seconds: f32) -> Option<&Frame> {
     match src {
         SpriteSource::Timed { frames, delays } => {
             if frames.is_empty() {
