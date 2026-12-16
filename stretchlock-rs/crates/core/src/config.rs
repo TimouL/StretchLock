@@ -481,10 +481,12 @@ mod tests {
     fn store_save_load_round_trip() {
         let dir = temp_dir("cfg-roundtrip");
         let store = ConfigStore::new(&dir);
-        let mut config = Config::default();
-        config.work_interval_minutes = 90;
+        let mut config = Config {
+            work_interval_minutes: 90,
+            log_level: "debug".into(),
+            ..Config::default()
+        };
         config.set_passphrase("secret");
-        config.log_level = "debug".into();
         store.save(&config).unwrap();
         assert!(!dir.join("config.tmp").exists());
         let loaded = store.load();

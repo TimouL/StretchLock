@@ -172,7 +172,7 @@ impl PipeStream {
                 windows::Win32::Foundation::HANDLE(self.inner.as_raw_handle() as _),
             )
         }
-        .map_err(|err| io::Error::other(err))
+        .map_err(io::Error::other)
     }
 }
 

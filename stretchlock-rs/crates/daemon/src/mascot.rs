@@ -81,8 +81,14 @@ const BUNDLED: &[BuiltinSet] = &[
     },
 ];
 
+enum CustomCache {
+    Unloaded,
+    Empty,
+    Loaded(Arc<SpriteSource>),
+}
+
 static SOURCE: Mutex<Option<Arc<SpriteSource>>> = Mutex::new(None);
-static CUSTOM_SOURCE: Mutex<Option<Option<Arc<SpriteSource>>>> = Mutex::new(None);
+static CUSTOM_SOURCE: Mutex<CustomCache> = Mutex::new(CustomCache::Unloaded);
 static SELECTED: Mutex<String> = Mutex::new(String::new());
 static DESCRIPTION: Mutex<String> = Mutex::new(String::new());
 
@@ -97,7 +103,7 @@ pub fn builtin_names() -> Vec<&'static str> {
 pub fn select_set(name: &str) {
     *SELECTED.lock() = name.to_string();
     *SOURCE.lock() = None;
-    *CUSTOM_SOURCE.lock() = None;
+    *CUSTOM_SOURCE.lock() = CustomCache::Unloaded;
 }
 
 pub fn user_sprite_dir() -> PathBuf {
@@ -528,8 +534,10 @@ thread_local! {
 
 fn custom_source() -> Option<Arc<SpriteSource>> {
     let mut guard = CUSTOM_SOURCE.lock();
-    if let Some(cached) = guard.as_ref() {
-        return cached.clone();
+    match &*guard {
+        CustomCache::Loaded(src) => return Some(src.clone()),
+        CustomCache::Empty => return None,
+        CustomCache::Unloaded => {}
     }
     let dir = user_sprite_dir();
     let built = {
@@ -553,7 +561,10 @@ fn custom_source() -> Option<Arc<SpriteSource>> {
             }
         }
     };
-    *guard = Some(built.clone());
+    *guard = match &built {
+        Some(src) => CustomCache::Loaded(src.clone()),
+        None => CustomCache::Empty,
+    };
     built
 }
 
@@ -637,8 +648,10 @@ pub fn render_selected_lottie(size: u32, t: f32) -> Option<(u32, u32, Vec<u8>)> 
             cached.in_point
         };
         let scale = size as f32 / cached.width as f32;
-        let mut config = rasterlottie::RenderConfig::default();
-        config.scale = scale;
+        let config = rasterlottie::RenderConfig {
+            scale,
+            ..Default::default()
+        };
         let out = cached.prepared.render_frame(frame, config).ok()?;
         // 水平翻转（原始动画朝左，翻转后朝右，与正面贴纸视觉一致）
         let ow = out.width as usize;

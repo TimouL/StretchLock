@@ -228,7 +228,7 @@ impl App {
                 .message_for(self.message_index.load(Ordering::SeqCst))
                 .to_string();
             let animate = config.animation_enabled;
-            let break_total = (config.break_duration_minutes as u32).saturating_mul(60);
+            let break_total = config.break_duration_minutes.saturating_mul(60);
             drop(config);
             let fraction = if break_total == 0 {
                 0.0

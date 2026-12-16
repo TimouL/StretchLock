@@ -164,7 +164,7 @@ impl Timer {
     pub fn snapshot(&self) -> TimerSnapshot {
         let g = self.inner.lock();
         TimerSnapshot {
-            state: g.state.clone(),
+            state: g.state,
             remaining_seconds: g.remaining,
         }
     }

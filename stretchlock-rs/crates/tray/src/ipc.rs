@@ -168,7 +168,7 @@ mod tests {
             Request::GetStatus,
             Request::SetEnabled(false),
             Request::ForceBreak,
-            Request::UpdateConfig(Box::new(Config::default())),
+            Request::UpdateConfig(Box::default()),
             Request::StopService {
                 passphrase: "pw".into(),
             },

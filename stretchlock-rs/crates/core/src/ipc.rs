@@ -69,7 +69,7 @@ mod tests {
             roundtrip(Request::ForceBreak),
             serde_json::json!({"type": "ForceBreak"})
         );
-        let config_json = roundtrip(Request::UpdateConfig(Box::new(Config::default())));
+        let config_json = roundtrip(Request::UpdateConfig(Box::default()));
         assert_eq!(config_json["type"], "UpdateConfig");
         assert!(config_json["data"].is_object());
         assert_eq!(

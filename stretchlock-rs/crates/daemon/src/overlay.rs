@@ -799,7 +799,7 @@ unsafe fn paint(hwnd: HWND) {
     let bg = d2d_color(11, 9, 19, 1.0);
     let _ = target.Clear(Some(&bg));
     if let Some(bmp) = &wt.capture_bitmap {
-        if let Some(capture) = CAPTURE.lock().as_ref().map(|c| c.clone()) {
+        if let Some(capture) = CAPTURE.lock().clone() {
             let mut win = RECT::default();
             let _ = GetWindowRect(hwnd, &mut win);
             let src = D2D_RECT_F {
@@ -1510,9 +1510,9 @@ unsafe fn widget_paint(hwnd: HWND) {
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, count);
     let r = height as f32 / 2.0;
     let a = 150u32;
-    let pr = (20 * a / 255) as u32;
-    let pg = (16 * a / 255) as u32;
-    let pb = (28 * a / 255) as u32;
+    let pr = 20 * a / 255;
+    let pg = 16 * a / 255;
+    let pb = 28 * a / 255;
     for y in 0..height {
         for x in 0..width {
             let fx = x as f32 + 0.5;
