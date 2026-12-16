@@ -8,7 +8,7 @@ const GLYPH: [u8; 4] = [0xF5, 0xF7, 0xFA, 0xFF];
 
 /// Background pixel inside the rounded square (corners clipped).
 fn background(x: usize, y: usize) -> bool {
-    let edge = |v: usize| v < 4 || v >= SIZE - 4;
+    let edge = |v: usize| !(4..SIZE - 4).contains(&v);
     !(edge(x) && edge(y))
 }
 
@@ -52,8 +52,8 @@ mod tests {
     #[test]
     fn icon_has_glyph_and_background() {
         let data = rgba();
-        assert!(data.iter().any(|&b| b == 0x25));
-        assert!(data.iter().any(|&b| b == 0xF5));
+        assert!(data.contains(&0x25));
+        assert!(data.contains(&0xF5));
         // corners stay transparent
         assert_eq!(&data[0..4], &[0, 0, 0, 0]);
     }

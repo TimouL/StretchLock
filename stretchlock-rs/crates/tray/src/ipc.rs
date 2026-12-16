@@ -153,7 +153,6 @@ fn request_kind(req: &Request) -> &'static str {
 mod tests {
     use super::*;
     use stretchlock_core::ipc::{Status, TimerState};
-    use stretchlock_core::Config;
 
     fn frame_round_trip(payload: &[u8]) -> Vec<u8> {
         let mut buf = Vec::new();
