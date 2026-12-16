@@ -103,18 +103,23 @@ impl Timer {
         let mut ev = TimerEvents::default();
         let mut g = self.inner.lock();
         let now = Instant::now();
-        let elapsed = match g.last_tick.take() {
-            Some(t) => now.duration_since(t).as_secs() as u32,
-            None => 0,
-        };
-        g.last_tick = Some(now);
-        if elapsed == 0 || g.state == TimerState::Idle {
-            return ev;
-        }
-        if g.state == TimerState::AwaitingResume {
-            // Paused, waiting for the resume button; keep the clock frozen.
+        if g.state == TimerState::Idle || g.state == TimerState::AwaitingResume {
             g.last_tick = None;
             return ev;
+        }
+        let elapsed = match g.last_tick {
+            Some(t) => now.duration_since(t).as_secs() as u32,
+            None => {
+                g.last_tick = Some(now);
+                0
+            }
+        };
+        if elapsed == 0 {
+            return ev;
+        }
+        if let Some(t) = g.last_tick {
+            // Advance by whole seconds so sub-second fractions accumulate across ticks.
+            g.last_tick = Some(t + std::time::Duration::from_secs(elapsed as u64));
         }
         match g.state {
             TimerState::Working => {
@@ -123,6 +128,7 @@ impl Timer {
                 } else {
                     g.remaining = g.break_seconds;
                     g.state = TimerState::Breaking;
+                    g.last_tick = Some(now);
                     ev.break_started = true;
                 }
             }

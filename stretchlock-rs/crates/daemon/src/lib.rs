@@ -22,7 +22,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--log-level" => {
-                log_level = args.next();
+                let Some(val) = args.next() else {
+                    eprintln!("--log-level requires a value");
+                    return 2;
+                };
+                log_level = Some(val);
             }
             other => {
                 eprintln!("Unknown argument: {}", other);
@@ -74,13 +78,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
         overlay::set_resume_sender(wake_tx.clone());
         hooks::set_wake_sender(wake_tx);
     }
+    let mut next_tick = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
-        match wake_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+        let wait = next_tick.saturating_duration_since(std::time::Instant::now());
+        match wake_rx.recv_timeout(wait) {
             Ok(()) => {
                 application.check_passphrase_override();
                 application.on_resume();
+                if std::time::Instant::now() >= next_tick {
+                    next_tick = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    application.tick_once();
+                }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => application.tick_once(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                next_tick = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                application.tick_once();
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -89,7 +102,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
 
 /// Keep the per-user Run key in sync with `autostart_daemon`.
 #[cfg(windows)]
-fn maintain_autostart(config: &stretchlock_core::config::Config) {
+pub(crate) fn maintain_autostart(config: &stretchlock_core::config::Config) {
     const VALUE_NAME: &str = "StretchLockDaemon";
     // Combined binary: the Run entry must select the daemon role explicitly.
     // set_run_key writes the string verbatim, so quote the path here for

@@ -41,6 +41,9 @@ pub fn random_salt() -> [u8; SALT_LEN] {
 }
 
 pub fn verify(plain: &str, stored: &PassphraseHash) -> bool {
+    if stored.iterations == 0 {
+        return false;
+    }
     let (salt, expected) = match (
         hex::decode(&stored.salt_hex),
         hex::decode(&stored.hash_hex),
@@ -48,6 +51,9 @@ pub fn verify(plain: &str, stored: &PassphraseHash) -> bool {
         (Ok(salt), Ok(expected)) => (salt, expected),
         _ => return false,
     };
+    if salt.is_empty() || expected.len() != HASH_LEN {
+        return false;
+    }
     let computed = hash_passphrase(plain, &salt, stored.iterations);
     constant_time_eq(&computed, &expected)
 }
@@ -112,5 +118,22 @@ mod tests {
             hash_hex: "nothex".into(),
         };
         assert!(!verify("pw", &stored));
+    }
+
+    #[test]
+    fn zero_iterations_or_wrong_length_is_rejected() {
+        let zero_iter = PassphraseHash {
+            salt_hex: hex::encode([1u8; SALT_LEN]),
+            iterations: 0,
+            hash_hex: hex::encode([0u8; HASH_LEN]),
+        };
+        assert!(!verify("pw", &zero_iter));
+
+        let short_hash = PassphraseHash {
+            salt_hex: hex::encode([1u8; SALT_LEN]),
+            iterations: 1000,
+            hash_hex: "aabb".into(),
+        };
+        assert!(!verify("pw", &short_hash));
     }
 }

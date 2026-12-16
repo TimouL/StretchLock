@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 use stretchlock_core::config::{
-    Config, DEFAULT_LOG_LEVEL, MAX_BREAK_DURATION, MAX_WORK_INTERVAL, MIN_BREAK_DURATION,
-    MIN_WORK_INTERVAL, VALID_LOG_LEVELS,
+    default_messages, Config, DEFAULT_LOG_LEVEL, MAX_BREAK_DURATION, MAX_WORK_INTERVAL,
+    MIN_BREAK_DURATION, MIN_WORK_INTERVAL, VALID_LOG_LEVELS,
 };
 
 /// Commands sent up from the page (`window.ipc.postMessage`).
@@ -168,7 +168,9 @@ pub fn apply_draft(current: &Config, draft: &DraftConfig) -> Config {
         .map(|line| line.trim().to_string())
         .filter(|line| !line.is_empty())
         .collect();
-    if !lines.is_empty() {
+    if lines.is_empty() {
+        config.messages = default_messages();
+    } else {
         config.messages = lines;
     }
     config
@@ -276,6 +278,8 @@ mod tests {
         assert!(!config.autostart_tray);
         // passphrase hash survives a plain settings save
         assert!(config.verify_passphrase("unlock"));
+        // blank messages restore the defaults
+        assert_eq!(config.messages, default_messages());
     }
 
     #[test]

@@ -79,9 +79,19 @@ fn listener_loop(handler: Arc<dyn RequestHandler>) {
                 continue;
             }
         }
-        // Keep a spare instance listening while this connection is served.
+        // Keep a spare instance listening while this connection is served on its
+        // own thread so one slow/stalled client cannot block the listener.
         let spare = create_pipe();
-        serve_connection(pending, handler.clone());
+        let conn_handler = handler.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("stretchlock-ipc-conn".into())
+            .spawn(move || serve_connection(pending, conn_handler))
+        {
+            log::warn!("Failed to spawn IPC connection thread: {}", err);
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(pending);
+            }
+        }
         pending = spare;
     }
 }

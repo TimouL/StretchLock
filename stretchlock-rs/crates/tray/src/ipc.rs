@@ -46,7 +46,11 @@ fn connect() -> std::io::Result<std::fs::File> {
 
 #[cfg(windows)]
 pub fn daemon_running() -> bool {
-    open_pipe().is_ok()
+    const ERROR_PIPE_BUSY: i32 = 231;
+    match open_pipe() {
+        Ok(_) => true,
+        Err(err) => err.raw_os_error() == Some(ERROR_PIPE_BUSY),
+    }
 }
 
 /// Path of the daemon executable: this exe itself, run with `--daemon`

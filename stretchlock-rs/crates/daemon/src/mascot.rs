@@ -82,6 +82,7 @@ const BUNDLED: &[BuiltinSet] = &[
 ];
 
 static SOURCE: Mutex<Option<Arc<SpriteSource>>> = Mutex::new(None);
+static CUSTOM_SOURCE: Mutex<Option<Option<Arc<SpriteSource>>>> = Mutex::new(None);
 static SELECTED: Mutex<String> = Mutex::new(String::new());
 static DESCRIPTION: Mutex<String> = Mutex::new(String::new());
 
@@ -96,6 +97,7 @@ pub fn builtin_names() -> Vec<&'static str> {
 pub fn select_set(name: &str) {
     *SELECTED.lock() = name.to_string();
     *SOURCE.lock() = None;
+    *CUSTOM_SOURCE.lock() = None;
 }
 
 pub fn user_sprite_dir() -> PathBuf {
@@ -143,7 +145,7 @@ fn load_source(selected: &str) -> SpriteSource {
         return SpriteSource::Sequence { frames: png_frames, fps: DEFAULT_FPS };
     }
 
-    let set = BUNDLED.iter().find(|s| s.name == selected).or_else(|| BUNDLED.first()).cloned().unwrap();
+    let set = BUNDLED.iter().find(|s| s.name == selected).or_else(|| BUNDLED.first()).copied().unwrap();
     let frames: Vec<Frame> = set.frames.iter().filter_map(|b| decode_png(b)).collect();
     *DESCRIPTION.lock() = format!("内置角色 {} ({} 帧)", set.name, frames.len());
     SpriteSource::Sequence { frames, fps: DEFAULT_FPS }
@@ -156,7 +158,7 @@ fn format_fps(delays: &[u32]) -> u32 {
     (delays.len() as f32 / (sum as f32 / 1000.0)).round() as u32
 }
 
-fn load_gif(path: &PathBuf) -> Option<(Vec<Frame>, Vec<u32>)> {
+fn load_gif(path: &std::path::Path) -> Option<(Vec<Frame>, Vec<u32>)> {
     let bytes = std::fs::read(path).ok()?;
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
@@ -164,50 +166,103 @@ fn load_gif(path: &PathBuf) -> Option<(Vec<Frame>, Vec<u32>)> {
 
     let width = decoder.width() as u32;
     let height = decoder.height() as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
     let mut canvas = vec![0u32; (width * height) as usize];
+    let mut prev_canvas: Option<Vec<u32>> = None;
+    let mut prev_dispose = gif::DisposalMethod::Keep;
+    let mut prev_rect = (0u32, 0u32, width, height);
     let mut frames = Vec::new();
     let mut delays = Vec::new();
 
-    while let Some(frame) = decoder.read_next_frame().ok()? {
-        let delay = (frame.delay.max(2) * 10) as u32;
+    while let Ok(Some(frame)) = decoder.read_next_frame() {
+        // Apply the *previous* frame's disposal method before drawing this frame.
+        match prev_dispose {
+            gif::DisposalMethod::Background => {
+                let (pl, pt, pw, ph) = prev_rect;
+                for y in pt..(pt + ph).min(height) {
+                    for x in pl..(pl + pw).min(width) {
+                        canvas[(y * width + x) as usize] = 0;
+                    }
+                }
+            }
+            gif::DisposalMethod::Previous => {
+                if let Some(saved) = prev_canvas.take() {
+                    canvas = saved;
+                }
+            }
+            _ => {}
+        }
+
+        if frame.dispose == gif::DisposalMethod::Previous {
+            prev_canvas = Some(canvas.clone());
+        } else {
+            prev_canvas = None;
+        }
+
+        let delay = (frame.delay.max(2) as u32) * 10;
         let fw = frame.width as u32;
         let fh = frame.height as u32;
-        let top = frame.top.max(0) as u32;
-        let left = frame.left.max(0) as u32;
+        let top = frame.top as u32;
+        let left = frame.left as u32;
 
         for y in 0..fh {
             for x in 0..fw {
                 let si = ((y * fw + x) * 4) as usize;
+                if si + 3 >= frame.buffer.len() {
+                    continue;
+                }
                 let r = frame.buffer[si] as u32;
                 let g = frame.buffer[si + 1] as u32;
                 let b = frame.buffer[si + 2] as u32;
                 let a = frame.buffer[si + 3] as u32;
-                let dx = left + x;
-                let dy = top + y;
-                if dx >= width || dy >= height { continue; }
-                let di = (dy * width + dx) as usize;
-                if frame.dispose == gif::DisposalMethod::Background {
-                    canvas[di] = 0;
+                if a == 0 {
                     continue;
                 }
-                if a == 0 { continue; }
-                let dst = canvas[di];
-                let alpha = a as f32 / 255.0;
-                let mix = |s: u32, d: u32| -> u32 { (s as f32 * alpha + d as f32 * (1.0 - alpha)).round() as u32 };
-                let rr = mix(r, (dst >> 16) & 0xFF);
-                let gg = mix(g, (dst >> 8) & 0xFF);
-                let bb = mix(b, dst & 0xFF);
-                canvas[di] = 0xFF00_0000 | (rr << 16) | (gg << 8) | bb;
+                let dx = left + x;
+                let dy = top + y;
+                if dx >= width || dy >= height {
+                    continue;
+                }
+                let di = (dy * width + dx) as usize;
+                // Store as 0xAABBGGRR to match `decode_png` and `composite_into`.
+                if a == 255 {
+                    canvas[di] = 0xFF00_0000 | (b << 16) | (g << 8) | r;
+                } else {
+                    let dst = canvas[di];
+                    let da = (dst >> 24) & 0xFF;
+                    if da == 0 {
+                        canvas[di] = (a << 24) | (b << 16) | (g << 8) | r;
+                    } else {
+                        let alpha = a as f32 / 255.0;
+                        let mix = |s: u32, d: u32| -> u32 {
+                            (s as f32 * alpha + d as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u32
+                        };
+                        let rr = mix(r, dst & 0xFF);
+                        let gg = mix(g, (dst >> 8) & 0xFF);
+                        let bb = mix(b, (dst >> 16) & 0xFF);
+                        let aa = (a + ((da * (255 - a)) / 255)).min(255);
+                        canvas[di] = (aa << 24) | (bb << 16) | (gg << 8) | rr;
+                    }
+                }
             }
         }
+        prev_dispose = frame.dispose;
+        prev_rect = (left, top, fw, fh);
+
         let (w, h, pixels) = trim_and_scale(&canvas, width, height);
         frames.push(Frame { width: w, height: h, pixels });
         delays.push(delay);
     }
-    Some((frames, delays))
+    if frames.is_empty() {
+        None
+    } else {
+        Some((frames, delays))
+    }
 }
 
-fn load_png_sequence(dir: &PathBuf) -> Vec<Frame> {
+fn load_png_sequence(dir: &std::path::Path) -> Vec<Frame> {
     let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(entries) => entries.flatten().map(|e| e.path())
             .filter(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false))
@@ -355,13 +410,13 @@ pub fn composite_into(
             let p10 = frame.pixels[(y0 * frame.width + x1) as usize];
             let p01 = frame.pixels[(y1 * frame.width + x0) as usize];
             let p11 = frame.pixels[(y1 * frame.width + x1) as usize];
-            let lerp = |a: u32, b: u32, t: f32| a as f32 + (b as f32 - a as f32) * t;
-            let ch = |p: u32, shift: u32| (p >> shift) & 0xFF;
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let ch = |p: u32, shift: u32| ((p >> shift) & 0xFF) as f32;
             let mut acc = [0f32; 4];
             for (k, shift) in [0u32, 8, 16, 24].iter().enumerate() {
                 let top = lerp(ch(p00, *shift), ch(p10, *shift), tx);
                 let bottom = lerp(ch(p01, *shift), ch(p11, *shift), tx);
-                acc[k] = lerp(top as u32, bottom as u32, ty);
+                acc[k] = lerp(top, bottom, ty);
             }
             let alpha = acc[3] / 255.0;
             if alpha <= 0.004 { continue; }
@@ -469,6 +524,87 @@ struct CachedLottie {
 thread_local! {
     static LOTTIE_CACHE: std::cell::RefCell<HashMap<String, CachedLottie>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+fn custom_source() -> Option<Arc<SpriteSource>> {
+    let mut guard = CUSTOM_SOURCE.lock();
+    if let Some(cached) = guard.as_ref() {
+        return cached.clone();
+    }
+    let dir = user_sprite_dir();
+    let built = {
+        let gif_path = dir.join("mascot.gif");
+        if gif_path.is_file() {
+            load_gif(&gif_path).map(|(frames, delays)| {
+                *DESCRIPTION.lock() =
+                    format!("GIF ({} 帧, {} fps)", frames.len(), format_fps(&delays));
+                Arc::new(SpriteSource::Timed { frames, delays })
+            })
+        } else {
+            let png_frames = load_png_sequence(&dir);
+            if png_frames.is_empty() {
+                None
+            } else {
+                *DESCRIPTION.lock() = format!("PNG 序列 ({} 帧)", png_frames.len());
+                Some(Arc::new(SpriteSource::Sequence {
+                    frames: png_frames,
+                    fps: DEFAULT_FPS,
+                }))
+            }
+        }
+    };
+    *guard = Some(built.clone());
+    built
+}
+
+fn frame_at<'a>(src: &'a SpriteSource, seconds: f32) -> Option<&'a Frame> {
+    match src {
+        SpriteSource::Timed { frames, delays } => {
+            if frames.is_empty() {
+                return None;
+            }
+            let loop_ms: u64 = delays.iter().map(|d| *d as u64).sum();
+            let ms = (seconds.max(0.0) * 1000.0) as u64;
+            let m = if loop_ms == 0 { 0 } else { ms % loop_ms };
+            let mut total = 0u64;
+            let mut idx = 0usize;
+            for (i, delay) in delays.iter().enumerate() {
+                total += *delay as u64;
+                if m < total {
+                    idx = i;
+                    break;
+                }
+            }
+            Some(&frames[idx.min(frames.len() - 1)])
+        }
+        SpriteSource::Sequence { frames, fps } => {
+            if frames.is_empty() {
+                return None;
+            }
+            let fps = fps.max(1.0);
+            let idx = ((seconds.max(0.0) * fps) as usize) % frames.len();
+            Some(&frames[idx])
+        }
+    }
+}
+
+/// Render the active mascot (custom GIF / PNG sequence if present, otherwise
+/// the selected bundled Lottie animation or SVG fallback) as premultiplied RGBA.
+pub fn render_active_frame(size: u32, t: f32) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(src) = custom_source() {
+        if let Some(frame) = frame_at(&src, t) {
+            let mut rgba = Vec::with_capacity(frame.pixels.len() * 4);
+            for &p in &frame.pixels {
+                let a = ((p >> 24) & 0xFF) as u8;
+                let r = ((((p & 0xFF) * a as u32) + 127) / 255) as u8;
+                let g = (((((p >> 8) & 0xFF) * a as u32) + 127) / 255) as u8;
+                let b = (((((p >> 16) & 0xFF) * a as u32) + 127) / 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            return Some((frame.width, frame.height, rgba));
+        }
+    }
+    render_selected_lottie(size, t).or_else(|| render_selected(size))
 }
 
 /// Render the selected bundled Lottie animation at time `t`, scaled to `size` wide.

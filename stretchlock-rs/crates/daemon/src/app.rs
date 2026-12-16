@@ -33,6 +33,8 @@ pub struct App {
     stats: Mutex<Stats>,
     timer: Arc<Timer>,
     breaking: AtomicBool,
+    /// Serializes break phase transitions across the main loop and IPC threads.
+    lifecycle: Mutex<()>,
     /// Rotates through the configured break messages, one per break.
     message_index: std::sync::atomic::AtomicUsize,
     #[cfg(windows)]
@@ -61,6 +63,7 @@ impl App {
             stats: Mutex::new(stats),
             timer,
             breaking: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
             message_index: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(windows)]
             hook: Mutex::new(None),
@@ -71,6 +74,7 @@ impl App {
 
     /// Advance the timer by one second and react to phase transitions.
     pub fn tick_once(&self) {
+        let _guard = self.lifecycle.lock();
         let events = self.timer.tick();
         if events.break_started {
             if self.config.lock().enabled {
@@ -110,6 +114,7 @@ impl App {
     pub fn check_passphrase_override(&self) {
         #[cfg(windows)]
         {
+            let _guard = self.lifecycle.lock();
             if self.timer.snapshot().state != TimerState::Breaking {
                 return;
             }
@@ -126,6 +131,7 @@ impl App {
     }
 
     pub fn force_break(&self) {
+        let _guard = self.lifecycle.lock();
         log::info!("force_break enter");
         self.timer.force_break_now();
         log::info!("force_break timer set, begin_break");
@@ -193,6 +199,7 @@ impl App {
 
     /// User clicked the resume button.
     pub fn on_resume(&self) {
+        let _guard = self.lifecycle.lock();
         if self.timer.snapshot().state != TimerState::AwaitingResume {
             return;
         }
@@ -279,6 +286,7 @@ impl App {
     }
 
     fn set_enabled(&self, enabled: bool) {
+        let _guard = self.lifecycle.lock();
         {
             let mut config = self.config.lock();
             config.enabled = enabled;
@@ -297,11 +305,16 @@ impl App {
         );
     }
 
-    fn apply_config(&self, new_config: Config) {
+    fn apply_config(&self, mut new_config: Config) {
+        new_config.validate();
+        let _guard = self.lifecycle.lock();
         // Snapshot the fields we need, then release the config lock before
         // touching the timer / overlay (keeps lock scope small).
-        let (work, break_min, enabled, log_level, mascot) = {
+        let (work, break_min, enabled, log_level, mascot, durations_changed, autostart_changed, saved_config) = {
             let mut config = self.config.lock();
+            let durations_changed = config.work_interval_minutes != new_config.work_interval_minutes
+                || config.break_duration_minutes != new_config.break_duration_minutes;
+            let autostart_changed = config.autostart_daemon != new_config.autostart_daemon;
             *config = new_config;
             if let Err(err) = self.store.save(&config) {
                 log::warn!("Failed to save config: {}", err);
@@ -312,12 +325,22 @@ impl App {
                 config.enabled,
                 config.log_level.clone(),
                 config.mascot.clone(),
+                durations_changed,
+                autostart_changed,
+                config.clone(),
             )
         };
 
+        stretchlock_core::logging::set_level(&log_level);
         #[cfg(windows)]
-        crate::mascot::select_set(&mascot);
-        self.timer.apply_config(work, break_min);
+        {
+            crate::mascot::select_set(&mascot);
+            if autostart_changed {
+                crate::maintain_autostart(&saved_config);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (&mascot, autostart_changed, &saved_config);
 
         if !enabled {
             self.timer.stop();
@@ -327,7 +350,14 @@ impl App {
             log::info!("Settings applied (timer disabled)");
             return;
         }
-        stretchlock_core::logging::set_level(&log_level);
+        if durations_changed {
+            self.timer.apply_config(work, break_min);
+            if self.breaking.load(Ordering::SeqCst) {
+                self.end_break();
+            }
+        } else {
+            self.timer.start();
+        }
         log::info!(
             "Settings applied: work {} min, break {} min, log level {}",
             work,
@@ -374,10 +404,12 @@ impl RequestHandler for App {
 
     fn shutdown(&self) {
         log::info!("Shutting down StretchLock daemon");
+        let _guard = self.lifecycle.lock();
         self.breaking.store(false, Ordering::SeqCst);
         #[cfg(windows)]
         {
             self.hook.lock().take();
+            self.keyboard.lock().take();
             overlay::deactivate();
         }
         self.timer.stop();

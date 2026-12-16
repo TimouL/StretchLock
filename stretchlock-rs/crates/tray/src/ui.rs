@@ -162,6 +162,19 @@ pub(crate) const SETTINGS_HTML: &str = r#"<!doctype html>
   #stopModal input { width: 100%; margin-bottom: 4px; }
   #stopError { color: var(--danger); font-size: 12px; margin: 2px 0 8px; min-height: 15px; }
   #stopModal .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  /* gate-only mode (standalone passphrase prompt without settings UI) */
+  body.gate-only #titlebar,
+  body.gate-only #page,
+  body.gate-only #footer { display: none !important; }
+  body.gate-only #stopModal {
+    position: static; flex: 1; display: flex; background: var(--bg);
+  }
+  body.gate-only #stopModal .sheet {
+    width: 100%; height: 100%; border: none; border-radius: 0;
+    box-shadow: none; background: var(--bg);
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 20px 24px 18px;
+  }
   /* toast */
   #toast {
     position: fixed; bottom: 56px; left: 50%; transform: translateX(-50%) translateY(8px);
@@ -173,7 +186,7 @@ pub(crate) const SETTINGS_HTML: &str = r#"<!doctype html>
   .hidden { display: none !important; }
 </style>
 </head>
-<body>
+<body class='gate-only'>
   <div id='titlebar'>
     <div class='caption'></div>
     <div class='title'>StretchLock</div>
@@ -334,7 +347,7 @@ function updateStatus(st) {
   } else if (st.state === 'breaking') {
     clock.textContent = fmt(st.remaining_seconds);
     text.textContent = '休息中…';
-  } else if (st.state === 'awaiting_resume') {
+  } else if (st.state === 'awaitingresume') {
     clock.textContent = '--:--';
     text.textContent = '休息完成';
   } else {
@@ -362,18 +375,21 @@ function applyConfig(c) {
 function receive(p) {
   switch (p.event) {
     case 'open':
+      gateOnly = false;
+      document.body.classList.remove('gate-only');
+      $('stopModal').classList.remove('open');
       applyConfig(p.config);
       updateStatus(p.status);
-      closePrompt();
       break;
     case 'prompt':
-      openPrompt(p.purpose);
+      openPrompt(p.purpose, true);
       break;
     case 'prompt-error':
       $('stopError').textContent = p.error || '口令错误';
       break;
     case 'prompt-done':
-      closePrompt();
+      gateOnly = false;
+      $('stopModal').classList.remove('open');
       send({ cmd: 'close' });
       break;
     case 'status':
@@ -386,6 +402,7 @@ function receive(p) {
       $('autostartTray').checked = c.autostart_tray;
       break;
     case 'saved':
+      if (p.config) { applyConfig(p.config); }
       $('pwOld').value = ''; $('pwNew').value = ''; $('pwConfirm').value = '';
       $('pwError').textContent = '';
       toast('设置已保存');
@@ -486,14 +503,17 @@ $('changePw').addEventListener('click', function () {
 
 /* passphrase gate (covers stop / disable / quit / settings) */
 var promptPurpose = 'stop';
+var gateOnly = true;
 var PROMPT_TEXT = {
   disable: { title: '停用计时器', desc: '停用后不再提醒休息，直到重新启用。请输入口令确认。' },
   settings: { title: '进入设置', desc: '请输入口令以打开设置。' },
   quit: { title: '退出托盘', desc: '退出托盘后服务仍在后台运行。请输入口令确认。' },
   stop: { title: '停止 StretchLock 服务', desc: '停止后休息提醒将暂停，直到重新启动服务。请输入口令确认。' }
 };
-function openPrompt(purpose) {
+function openPrompt(purpose, isGateOnly) {
   promptPurpose = purpose;
+  gateOnly = !!isGateOnly;
+  document.body.classList.toggle('gate-only', gateOnly);
   var t = PROMPT_TEXT[purpose] || PROMPT_TEXT.stop;
   $('promptTitle').textContent = t.title;
   $('promptDesc').textContent = t.desc;
@@ -502,8 +522,14 @@ function openPrompt(purpose) {
   $('stopModal').classList.add('open');
   $('stopPassphrase').focus();
 }
-function closePrompt() { $('stopModal').classList.remove('open'); }
-$('stopBtn').addEventListener('click', function () { openPrompt('stop'); });
+function closePrompt() {
+  if (gateOnly) {
+    send({ cmd: 'close' });
+    return;
+  }
+  $('stopModal').classList.remove('open');
+}
+$('stopBtn').addEventListener('click', function () { openPrompt('stop', false); });
 $('stopCancel').addEventListener('click', closePrompt);
 $('promptConfirm').addEventListener('click', function () {
   var pw = $('stopPassphrase').value;
@@ -517,7 +543,13 @@ document.addEventListener('keydown', function (e) {
   }
 });
 $('stopModal').addEventListener('mousedown', function (e) {
-  if (e.target === $('stopModal')) { closePrompt(); }
+  if (e.target === $('stopModal')) {
+    if (!gateOnly) { closePrompt(); }
+    return;
+  }
+  if (gateOnly && e.button === 0 && e.target.tagName !== 'INPUT' && e.target.tagName !== 'BUTTON') {
+    send({ cmd: 'drag' });
+  }
 });
 
 send({ cmd: 'ready' });

@@ -15,9 +15,9 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_QUIT,
-    WM_SYSKEYDOWN,
+    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// RAII holder for the blocking mouse hook. `start_mouse_block` installs
@@ -53,6 +53,12 @@ pub fn start_mouse_block() -> Option<HookGuard> {
         .name("stretchlock-mouse-hook".into())
         .spawn(move || {
             let thread_id = unsafe { GetCurrentThreadId() };
+            let mut msg = MSG::default();
+            // Force message queue creation before reporting readiness so
+            // PostThreadMessageW(WM_QUIT) cannot race with thread startup.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
             let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) };
             let report = match &hook {
                 Ok(handle) => (handle.0 as isize, thread_id, None),
@@ -62,7 +68,6 @@ pub fn start_mouse_block() -> Option<HookGuard> {
             if hook.is_err() {
                 return;
             }
-            let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
             }
@@ -134,6 +139,17 @@ fn notify_passphrase_submitted() {
 struct PassphraseState {
     chars: Vec<u8>,
     submitted: bool,
+    lshift_down: bool,
+    rshift_down: bool,
+    shift_down: bool,
+    caps_on: bool,
+    caps_key_down: bool,
+    lctrl_down: bool,
+    rctrl_down: bool,
+    lalt_down: bool,
+    ralt_down: bool,
+    lwin_down: bool,
+    rwin_down: bool,
 }
 
 impl PassphraseState {
@@ -142,6 +158,116 @@ impl PassphraseState {
         PassphraseState {
             chars: Vec::new(),
             submitted: false,
+            lshift_down: false,
+            rshift_down: false,
+            shift_down: false,
+            caps_on: false,
+            caps_key_down: false,
+            lctrl_down: false,
+            rctrl_down: false,
+            lalt_down: false,
+            ralt_down: false,
+            lwin_down: false,
+            rwin_down: false,
+        }
+    }
+
+    fn shift_active(&self) -> bool {
+        self.lshift_down || self.rshift_down || self.shift_down
+    }
+
+    fn blocking_modifier_active(&self) -> bool {
+        self.lctrl_down
+            || self.rctrl_down
+            || self.lalt_down
+            || self.ralt_down
+            || self.lwin_down
+            || self.rwin_down
+    }
+
+    fn sync_from_os(&mut self) {
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 };
+        self.lshift_down = down(0xA0);
+        self.rshift_down = down(0xA1);
+        self.shift_down = false;
+        self.caps_on = unsafe { GetKeyState(0x14) as u16 & 1 != 0 };
+        self.caps_key_down = false;
+        self.lctrl_down = down(0xA2);
+        self.rctrl_down = down(0xA3);
+        self.lalt_down = down(0xA4);
+        self.ralt_down = down(0xA5);
+        self.lwin_down = down(0x5B);
+        self.rwin_down = down(0x5C);
+    }
+
+    fn update_modifier(&mut self, vk: u32, is_down: bool) -> bool {
+        match vk {
+            0xA0 /* VK_LSHIFT */ => {
+                self.lshift_down = is_down;
+                true
+            }
+            0xA1 /* VK_RSHIFT */ => {
+                self.rshift_down = is_down;
+                true
+            }
+            0x10 /* VK_SHIFT */ => {
+                self.shift_down = is_down;
+                if !is_down {
+                    self.lshift_down = false;
+                    self.rshift_down = false;
+                }
+                true
+            }
+            0x14 /* VK_CAPITAL */ => {
+                if is_down {
+                    if !self.caps_key_down {
+                        self.caps_on = !self.caps_on;
+                        self.caps_key_down = true;
+                    }
+                } else {
+                    self.caps_key_down = false;
+                }
+                true
+            }
+            0xA2 /* VK_LCONTROL */ => {
+                self.lctrl_down = is_down;
+                true
+            }
+            0xA3 /* VK_RCONTROL */ => {
+                self.rctrl_down = is_down;
+                true
+            }
+            0x11 /* VK_CONTROL */ => {
+                if !is_down {
+                    self.lctrl_down = false;
+                    self.rctrl_down = false;
+                }
+                true
+            }
+            0xA4 /* VK_LMENU */ => {
+                self.lalt_down = is_down;
+                true
+            }
+            0xA5 /* VK_RMENU */ => {
+                self.ralt_down = is_down;
+                true
+            }
+            0x12 /* VK_MENU */ => {
+                if !is_down {
+                    self.lalt_down = false;
+                    self.ralt_down = false;
+                }
+                true
+            }
+            0x5B /* VK_LWIN */ => {
+                self.lwin_down = is_down;
+                true
+            }
+            0x5C /* VK_RWIN */ => {
+                self.rwin_down = is_down;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -169,6 +295,55 @@ pub fn reset_passphrase_buffer() {
     let mut state = PASSPHRASE_BUFFER.lock();
     state.chars.clear();
     state.submitted = false;
+    state.sync_from_os();
+}
+
+/// Map a virtual-key code + Shift/CapsLock state into a printable ASCII byte.
+fn vk_to_ascii(vk: u32, shift: bool, caps: bool) -> Option<u8> {
+    let ch = match vk {
+        0x20 /* VK_SPACE */ => b' ',
+        // Top-row digits (US ANSI shifted symbols).
+        0x30 => if shift { b')' } else { b'0' },
+        0x31 => if shift { b'!' } else { b'1' },
+        0x32 => if shift { b'@' } else { b'2' },
+        0x33 => if shift { b'#' } else { b'3' },
+        0x34 => if shift { b'$' } else { b'4' },
+        0x35 => if shift { b'%' } else { b'5' },
+        0x36 => if shift { b'^' } else { b'6' },
+        0x37 => if shift { b'&' } else { b'7' },
+        0x38 => if shift { b'*' } else { b'8' },
+        0x39 => if shift { b'(' } else { b'9' },
+        // Letters: uppercase when shift XOR caps.
+        0x41..=0x5A => {
+            if shift ^ caps {
+                vk as u8
+            } else {
+                vk as u8 + 32
+            }
+        }
+        // Numpad digits and operators.
+        0x60..=0x69 => b'0' + (vk - 0x60) as u8,
+        0x6A => b'*',
+        0x6B => b'+',
+        0x6C => b',',
+        0x6D => b'-',
+        0x6E => b'.',
+        0x6F => b'/',
+        // OEM punctuation keys (US ANSI layout).
+        0xBA => if shift { b':' } else { b';' },
+        0xBB => if shift { b'+' } else { b'=' },
+        0xBC => if shift { b'<' } else { b',' },
+        0xBD => if shift { b'_' } else { b'-' },
+        0xBE => if shift { b'>' } else { b'.' },
+        0xBF => if shift { b'?' } else { b'/' },
+        0xC0 => if shift { b'~' } else { b'`' },
+        0xDB => if shift { b'{' } else { b'[' },
+        0xDC => if shift { b'|' } else { b'\\' },
+        0xDD => if shift { b'}' } else { b']' },
+        0xDE => if shift { b'"' } else { b'\'' },
+        _ => return None,
+    };
+    Some(ch)
 }
 
 unsafe extern "system" fn keyboard_hook_proc(
@@ -180,38 +355,47 @@ unsafe extern "system" fn keyboard_hook_proc(
         return CallNextHookEx(None, n_code, w_param, l_param);
     }
     let msg_code = w_param.0 as u32;
-    if msg_code != WM_KEYDOWN && msg_code != WM_SYSKEYDOWN {
-        // Swallow every key-up as well; they carry no data we need.
-        return LRESULT(1);
-    }
+    let is_down = msg_code == WM_KEYDOWN || msg_code == WM_SYSKEYDOWN;
+    let is_up = msg_code == WM_KEYUP || msg_code == WM_SYSKEYUP;
     let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
-    let vk = info.vkCode as u32;
+    let vk = info.vkCode;
 
-    // Ctrl/Alt/Win (both flavours) held: always swallow, never buffer.
-    let ctrl = GetAsyncKeyState(0x11i32 /*VK_CONTROL*/) as u16 & 0x8000 != 0;
-    let alt = GetAsyncKeyState(0x12i32 /*VK_MENU*/) as u16 & 0x8000 != 0;
-    let win = GetAsyncKeyState(0x5Bi32 /*VK_LWIN*/) as u16 & 0x8000 != 0
-        || GetAsyncKeyState(0x5Ci32 /*VK_RWIN*/) as u16 & 0x8000 != 0;
-    if ctrl || alt || win {
+    if !is_down && !is_up {
         return LRESULT(1);
     }
-    // CapsLock toggle state: toggled = uppercase letters.
-    let caps = GetKeyState(0x14i32 /*VK_CAPITAL*/) as u16 & 1 != 0;
+
+    // Track modifier & CapsLock transitions explicitly inside the hook so
+    // swallowing keys never freezes Shift/CapsLock state.
+    if is_up {
+        PASSPHRASE_BUFFER.lock().update_modifier(vk, false);
+        return LRESULT(1);
+    }
+
+    {
+        let mut state = PASSPHRASE_BUFFER.lock();
+        if state.update_modifier(vk, true) {
+            return LRESULT(1);
+        }
+        if state.blocking_modifier_active() {
+            return LRESULT(1);
+        }
+    }
 
     match vk {
-        // Enter submits what has been typed so far.
-        0x0D /*VK_RETURN*/ => {
-            let mut state = PASSPHRASE_BUFFER.lock();
-            state.submitted = !state.chars.is_empty();
-            if !state.submitted {
-                state.chars.clear();
+        // Enter (main or numpad) submits what has been typed so far.
+        0x0D /* VK_RETURN */ => {
+            {
+                let mut state = PASSPHRASE_BUFFER.lock();
+                state.submitted = !state.chars.is_empty();
+                if !state.submitted {
+                    state.chars.clear();
+                }
             }
-            drop(state);
             crate::overlay::set_passphrase_len(0);
             notify_passphrase_submitted();
             LRESULT(1)
         }
-        0x08 /*VK_BACK*/ => {
+        0x08 /* VK_BACK */ => {
             let len = {
                 let mut state = PASSPHRASE_BUFFER.lock();
                 state.chars.pop();
@@ -220,53 +404,30 @@ unsafe extern "system" fn keyboard_hook_proc(
             crate::overlay::set_passphrase_len(len);
             LRESULT(1)
         }
-        0x1B /*VK_ESCAPE*/ | 0x09 /*VK_TAB*/ | 0x20 /*VK_SPACE*/ => LRESULT(1),
-        0x30..=0x5A /*0-9 A-Z*/ => {
-            let mut state = PASSPHRASE_BUFFER.lock();
-            if state.chars.len() < PassphraseState::MAX_LEN && !state.submitted {
-                let shift = GetAsyncKeyState(0x10i32 /*VK_SHIFT*/) as u16 & 0x8000 != 0;
-                let ch = match vk {
-                    // Digits: shifted variants per US layout.
-                    0x30 => if shift { b')' } else { b'0' },
-                    0x31 => if shift { b'!' } else { b'1' },
-                    0x32 => if shift { b'@' } else { b'2' },
-                    0x33 => if shift { b'#' } else { b'3' },
-                    0x34 => if shift { b'$' } else { b'4' },
-                    0x35 => if shift { b'%' } else { b'5' },
-                    0x36 => if shift { b'^' } else { b'6' },
-                    0x37 => if shift { b'&' } else { b'7' },
-                    0x38 => if shift { b'*' } else { b'8' },
-                    0x39 => if shift { b'(' } else { b'9' },
-                    // OEM keys on the main block.
-                    0xBA => if shift { b':' } else { b';' },
-                    0xBB => if shift { b'+' } else { b'=' },
-                    0xBC => if shift { b'<' } else { b',' },
-                    0xBD => if shift { b'_' } else { b'-' },
-                    0xBE => if shift { b'>' } else { b'.' },
-                    0xBF => if shift { b'?' } else { b'/' },
-                    0xC0 => if shift { b'~' } else { b'`' },
-                    0xDB => if shift { b'{' } else { b'[' },
-                    0xDC => if shift { b'|' } else { b'\\' },
-                    0xDD => if shift { b'}' } else { b']' },
-                    0xDE => if shift { b'"' } else { b'\'' },
-                    // Letters: uppercase when shift XOR caps.
-                    _ if (0x41..=0x5A).contains(&vk) => {
-                        if shift ^ caps { vk as u8 } else { vk as u8 + 32 }
+        0x1B /* VK_ESCAPE */ | 0x09 /* VK_TAB */ => LRESULT(1),
+        _ => {
+            let updated_len = {
+                let mut state = PASSPHRASE_BUFFER.lock();
+                if state.chars.len() < PassphraseState::MAX_LEN && !state.submitted {
+                    let shift = state.shift_active();
+                    let caps = state.caps_on;
+                    if let Some(ch) = vk_to_ascii(vk, shift, caps) {
+                        state.chars.push(ch);
+                        Some(state.chars.len())
+                    } else {
+                        None
                     }
-                    _ => b'?',
-                };
-                if ch != b'?' || (0x30..=0x5A).contains(&vk) || (0xBA..=0xDE).contains(&vk) {
-                    state.chars.push(ch);
+                } else {
+                    None
                 }
-                let len = state.chars.len();
-                drop(state);
+            };
+            if let Some(len) = updated_len {
                 // Instant feedback: the overlay repaints the masked field now
                 // instead of waiting for the next one-second tick.
                 crate::overlay::set_passphrase_len(len);
             }
             LRESULT(1)
         }
-        _ => LRESULT(1),
     }
 }
 
@@ -285,8 +446,15 @@ pub fn start_keyboard_capture() -> Option<KeyboardGuard> {
         .name("stretchlock-keyboard-hook".into())
         .spawn(move || {
             let thread_id = unsafe { GetCurrentThreadId() };
+            let mut msg = MSG::default();
+            // Create the message queue before reporting readiness to avoid a
+            // PostThreadMessageW(WM_QUIT) race on quick teardown.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
             reset_passphrase_buffer();
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) };
+            let hook =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) };
             let report = match &hook {
                 Ok(handle) => (handle.0 as isize, thread_id, None),
                 Err(err) => (0, thread_id, Some(err.to_string())),
@@ -295,7 +463,6 @@ pub fn start_keyboard_capture() -> Option<KeyboardGuard> {
             if hook.is_err() {
                 return;
             }
-            let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
             }
@@ -315,10 +482,7 @@ pub fn start_keyboard_capture() -> Option<KeyboardGuard> {
         }
     };
     if let Some(err) = failure {
-        log::warn!(
-            "SetWindowsHookExW keyboard failed: {}",
-            err
-        );
+        log::warn!("SetWindowsHookExW keyboard failed: {}", err);
         return None;
     }
     log::info!("Keyboard capture active (passphrase buffer armed)");
@@ -339,5 +503,52 @@ impl Drop for KeyboardGuard {
             let _ = PostThreadMessageW(self.pump_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
         reset_passphrase_buffer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_maps_letters_with_shift_and_caps() {
+        assert_eq!(vk_to_ascii(0x41, false, false), Some(b'a'));
+        assert_eq!(vk_to_ascii(0x41, true, false), Some(b'A'));
+        assert_eq!(vk_to_ascii(0x41, false, true), Some(b'A'));
+        assert_eq!(vk_to_ascii(0x41, true, true), Some(b'a'));
+    }
+
+    #[test]
+    fn vk_maps_digits_numpad_space_and_oem() {
+        assert_eq!(vk_to_ascii(0x31, false, false), Some(b'1'));
+        assert_eq!(vk_to_ascii(0x31, true, false), Some(b'!'));
+        assert_eq!(vk_to_ascii(0x60, false, false), Some(b'0'));
+        assert_eq!(vk_to_ascii(0x69, true, false), Some(b'9'));
+        assert_eq!(vk_to_ascii(0x20, false, false), Some(b' '));
+        assert_eq!(vk_to_ascii(0xBD, false, false), Some(b'-'));
+        assert_eq!(vk_to_ascii(0xBD, true, false), Some(b'_'));
+        assert_eq!(vk_to_ascii(0xBE, false, false), Some(b'.'));
+        assert_eq!(vk_to_ascii(0xBA, true, false), Some(b':'));
+        assert_eq!(vk_to_ascii(0x3B, false, false), None);
+    }
+
+    #[test]
+    fn modifier_state_tracks_shift_and_caps_toggle() {
+        let mut s = PassphraseState::new();
+        assert!(!s.shift_active());
+        assert!(s.update_modifier(0xA0, true));
+        assert!(s.shift_active());
+        assert!(s.update_modifier(0xA0, false));
+        assert!(!s.shift_active());
+
+        // CapsLock toggles once on keydown (repeats ignored) until keyup.
+        assert!(!s.caps_on);
+        assert!(s.update_modifier(0x14, true));
+        assert!(s.caps_on);
+        assert!(s.update_modifier(0x14, true));
+        assert!(s.caps_on);
+        assert!(s.update_modifier(0x14, false));
+        assert!(s.update_modifier(0x14, true));
+        assert!(!s.caps_on);
     }
 }

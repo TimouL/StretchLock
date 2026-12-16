@@ -6,9 +6,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
         Some("--daemon") => {
+            args.next();
             let code = stretchlock_daemon::run(args);
             std::process::exit(code);
         }
@@ -19,72 +20,26 @@ fn main() {
             println!("       StretchLock --daemon   start the service process");
             std::process::exit(0);
         }
-        Some(other) => {
-            eprintln!("Unknown argument: {other}");
-            eprintln!("Run StretchLock --help for usage.");
-            std::process::exit(2);
-        }
-        None => {
-            ensure_daemon();
-            let code = stretchlock_tray::run();
+        _ => {
+            let mut log_level: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--log-level" => {
+                        let Some(val) = args.next() else {
+                            eprintln!("--log-level requires a value");
+                            std::process::exit(2);
+                        };
+                        log_level = Some(val);
+                    }
+                    other => {
+                        eprintln!("Unknown argument: {other}");
+                        eprintln!("Run StretchLock --help for usage.");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let code = stretchlock_tray::run_with_log_level(log_level);
             std::process::exit(code);
         }
     }
 }
-
-/// Spawn `current_exe() --daemon` detached when the service is not running.
-#[cfg(windows)]
-fn ensure_daemon() {
-    if daemon_reachable() {
-        return;
-    }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(err) => {
-            log::warn!("cannot locate current exe: {err}");
-            return;
-        }
-    };
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    match std::process::Command::new(&exe)
-        .arg("--daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-    {
-        Ok(child) => log::info!("spawned daemon pid {}", child.id()),
-        Err(err) => {
-            log::warn!("failed to spawn daemon: {err}");
-            return;
-        }
-    }
-    // Give the named pipe a moment to come up.
-    for _ in 0..20 {
-        if daemon_reachable() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-}
-
-#[cfg(windows)]
-fn daemon_reachable() -> bool {
-    use std::fs::OpenOptions;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(r"\\.\pipe\stretchlock")
-        .is_ok()
-}
-
-#[cfg(not(windows))]
-fn daemon_reachable() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-fn ensure_daemon() {}

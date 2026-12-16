@@ -16,11 +16,11 @@ use parking_lot::Mutex;
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, ReleaseDC,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, EnumDisplayMonitors, GetDC, GetMonitorInfoW, InvalidateRect, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC,
-    LOGPIXELSY, MONITORINFO, SRCCOPY, TRANSPARENT,
+    MONITORINFO, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -30,18 +30,18 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowRect, LoadCursorW, PostMessageW, PostThreadMessageW, RegisterClassW,
+    GetSystemMetrics, GetWindowRect, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
     SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, HCURSOR, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETWORKAREA,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_PAINT, WM_TIMER, WM_LBUTTONDOWN,
+    CS_HREDRAW, CS_VREDRAW, HCURSOR, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OVERLAY_CLASS: windows::core::PCWSTR = w!("StretchLockOverlay");
@@ -50,6 +50,7 @@ const WM_APP_DEACTIVATE: u32 = WM_APP + 2;
 const WM_APP_UPDATE: u32 = WM_APP + 3;
 const WM_APP_WIDGET_UPDATE: u32 = WM_APP + 4;
 const WM_APP_WIDGET_HIDE: u32 = WM_APP + 5;
+const WM_APP_RECREATE: u32 = WM_APP + 6;
 
 const WIDGET_CLASS: windows::core::PCWSTR = w!("StretchLockCountdown");
 
@@ -147,6 +148,9 @@ fn resume_button_rect(client: &RECT, scale: f32) -> RECT {
 
 static WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ANIMATE_ENABLED: AtomicBool = AtomicBool::new(true);
+static PASSPHRASE_LEN: AtomicUsize = AtomicUsize::new(0);
+static RECREATE_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Displayed ring fraction; eases toward the target every frame so the ring
 /// shrinks smoothly instead of jumping once per second.
 
@@ -209,6 +213,8 @@ pub fn activate() {
 
 pub fn deactivate() {
     ACTIVE.store(false, Ordering::SeqCst);
+    PASSPHRASE_LEN.store(0, Ordering::SeqCst);
+    CONTENT.lock().done = false;
     broadcast(WM_APP_DEACTIVATE);
     *CAPTURE.lock() = None;
 }
@@ -216,14 +222,9 @@ pub fn deactivate() {
 /// Update only the masked passphrase length. Called from the keyboard hook so
 /// typed characters show up immediately instead of waiting for the 1 Hz tick.
 pub fn set_passphrase_len(len: usize) {
-    {
-        let mut content = CONTENT.lock();
-        if content.passphrase_len == len {
-            return;
-        }
-        content.passphrase_len = len;
+    if PASSPHRASE_LEN.swap(len, Ordering::SeqCst) != len {
+        broadcast(WM_APP_UPDATE);
     }
-    broadcast(WM_APP_UPDATE);
 }
 
 /// Update the text slots shown on every overlay.
@@ -239,6 +240,8 @@ pub fn update(
     fraction: f32,
     done: bool,
 ) {
+    PASSPHRASE_LEN.store(passphrase_len, Ordering::SeqCst);
+    ANIMATE_ENABLED.store(animate, Ordering::SeqCst);
     {
         let mut content = CONTENT.lock();
         content.title = title.to_owned();
@@ -261,15 +264,6 @@ fn broadcast(msg: u32) {
             let _ = PostMessageW(HWND(hwnd as _), msg, WPARAM(0), LPARAM(0));
         }
     }
-    if windows.is_empty() {
-        if let Some(id) = *UI_THREAD_ID.lock() {
-            if id != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(id, msg, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-    }
 }
 
 fn ui_thread_main() {
@@ -283,6 +277,11 @@ fn ui_thread_main() {
         recreate_windows();
         register_widget_class();
         create_widget_window();
+        if !ACTIVE.load(Ordering::SeqCst) && !WIDGET_TEXT.lock().is_empty() {
+            if let Some(value) = *WIDGET_HWND.lock() {
+                let _ = PostMessageW(HWND(value as _), WM_APP_WIDGET_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -317,17 +316,36 @@ unsafe fn register_overlay_class() -> bool {
 
 unsafe fn recreate_windows() -> Vec<HWND> {
     let stale: Vec<isize> = WINDOWS.lock().drain(..).collect();
+    {
+        let mut targets = WINDOW_TARGETS.lock();
+        if let Some(map) = targets.as_mut() {
+            for value in &stale {
+                map.remove(value);
+            }
+        }
+    }
     for value in stale {
         let _ = DestroyWindow(HWND(value as _));
     }
 
-    let _ = EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(0));
+    let mut rects: Vec<RECT> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        None,
+        None,
+        Some(monitor_enum_proc),
+        LPARAM(&mut rects as *mut Vec<RECT> as isize),
+    );
 
-    let windows: Vec<HWND> = WINDOWS
-        .lock()
-        .iter()
-        .map(|&value| HWND(value as _))
-        .collect();
+    let mut created: Vec<isize> = Vec::with_capacity(rects.len());
+    let mut windows: Vec<HWND> = Vec::with_capacity(rects.len());
+    for rect in &rects {
+        if let Some(hwnd) = create_overlay_window(rect) {
+            created.push(hwnd.0 as isize);
+            windows.push(hwnd);
+        }
+    }
+    *WINDOWS.lock() = created;
+
     if ACTIVE.load(Ordering::SeqCst) {
         for &hwnd in &windows {
             show_topmost(hwnd);
@@ -341,16 +359,15 @@ unsafe extern "system" fn monitor_enum_proc(
     hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
-    _data: LPARAM,
+    data: LPARAM,
 ) -> BOOL {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if GetMonitorInfoW(hmonitor, &mut info).as_bool() {
-        if let Some(hwnd) = create_overlay_window(&info.rcMonitor) {
-            WINDOWS.lock().push(hwnd.0 as isize);
-        }
+    if GetMonitorInfoW(hmonitor, &mut info).as_bool() && data.0 != 0 {
+        let rects = &mut *(data.0 as *mut Vec<RECT>);
+        rects.push(info.rcMonitor);
     }
     BOOL(1)
 }
@@ -416,13 +433,39 @@ unsafe extern "system" fn overlay_wndproc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE => {
+            if !RECREATE_QUEUED.swap(true, Ordering::SeqCst) {
+                let _ = PostMessageW(hwnd, WM_APP_RECREATE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_APP_RECREATE => {
+            RECREATE_QUEUED.store(false, Ordering::SeqCst);
             recreate_windows();
+            if let Some(widget) = WIDGET_HWND.lock().take() {
+                let _ = DestroyWindow(HWND(widget as _));
+            }
+            create_widget_window();
+            if !ACTIVE.load(Ordering::SeqCst) && !WIDGET_TEXT.lock().is_empty() {
+                let widget = *WIDGET_HWND.lock();
+                if let Some(widget) = widget {
+                    let _ = PostMessageW(
+                        HWND(widget as _),
+                        WM_APP_WIDGET_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
-            if ACTIVE.load(Ordering::SeqCst) {
+            if ACTIVE.load(Ordering::SeqCst) && ANIMATE_ENABLED.load(Ordering::SeqCst) {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
                 let mut card = card_rect(&client);
@@ -436,7 +479,10 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(0)
         }
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             paint(hwnd);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -445,10 +491,7 @@ unsafe extern "system" fn overlay_wndproc(
             if CONTENT.lock().done {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let screen = GetDC(None);
-                let dpi = GetDeviceCaps(screen, LOGPIXELSY).max(96);
-                let _ = ReleaseDC(None, screen);
-                let scale = dpi as f32 / 96.0;
+                let scale = window_scale(hwnd);
                 let rect = resume_button_rect(&client, scale);
                 let lp = lparam.0 as u32;
                 let x = (lp & 0xFFFF) as i16 as i32;
@@ -781,19 +824,11 @@ unsafe fn paint(hwnd: HWND) {
         }
     }
 
-    let content = CONTENT.lock().clone();
+    let mut content = CONTENT.lock().clone();
+    content.passphrase_len = PASSPHRASE_LEN.load(Ordering::SeqCst);
     let cx = width as f32 / 2.0;
 
-    let screen = GetDC(None);
-    let dpi = if screen.is_invalid() {
-        96
-    } else {
-        GetDeviceCaps(screen, LOGPIXELSY).max(96)
-    };
-    if !screen.is_invalid() {
-        let _ = ReleaseDC(None, screen);
-    }
-    let scale = dpi as f32 / 96.0;
+    let scale = window_scale(hwnd);
     let g = 8.0 * scale;
     let mut cursor = short * 0.045;
 
@@ -1010,19 +1045,17 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if target.EndDraw(None, None).is_err() {
-        let _ = target.Resize(&D2D_SIZE_U {
-            width: width as u32,
-            height: height as u32,
-        });
-        wt.capture_bitmap = None;
+        drop(target);
+        map.remove(&key);
     }
 }
 
+unsafe fn window_scale(hwnd: HWND) -> f32 {
+    let dpi = GetDpiForWindow(hwnd);
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    dpi as f32 / 96.0
+}
 
-/// Paint the blurred desktop capture for this monitor, or a solid fallback.
-/// Composite the current mascot frame into the back-buffer pixels.
-#[allow(clippy::too_many_arguments)]
-/// Greedy character-wise wrapping (handles CJK); returns lines + widest width.
 // ---- Direct2D rendering ----
 
 fn d2d_color(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -1187,7 +1220,7 @@ unsafe fn draw_mascot_d2d(
     } else {
         0.0
     };
-    let Some((ow, oh, buf)) = crate::mascot::render_selected_lottie(size, t) else {
+    let Some((ow, oh, buf)) = crate::mascot::render_active_frame(size, t) else {
         return;
     };
 
@@ -1335,10 +1368,22 @@ unsafe fn draw_ring_d2d(
 
 /// Update and show the top-right countdown widget.
 pub fn widget_update(text: &str) {
-    *WIDGET_TEXT.lock() = text.to_owned();
+    let changed = {
+        let mut current = WIDGET_TEXT.lock();
+        if *current == text {
+            false
+        } else {
+            *current = text.to_owned();
+            true
+        }
+    };
     if let Some(value) = *WIDGET_HWND.lock() {
-        unsafe {
-            let _ = PostMessageW(HWND(value as _), WM_APP_WIDGET_UPDATE, WPARAM(0), LPARAM(0));
+        let hwnd = HWND(value as _);
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if changed || !visible {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_WIDGET_UPDATE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -1410,7 +1455,7 @@ unsafe extern "system" fn widget_wndproc(
         WM_APP_WIDGET_UPDATE => {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             force_topmost(hwnd);
-            let _ = InvalidateRect(hwnd, None, true);
+            widget_paint(hwnd);
             LRESULT(0)
         }
         WM_APP_WIDGET_HIDE => {
@@ -1419,7 +1464,10 @@ unsafe extern "system" fn widget_wndproc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             widget_paint(hwnd);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
