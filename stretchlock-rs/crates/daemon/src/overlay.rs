@@ -151,8 +151,6 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANIMATE_ENABLED: AtomicBool = AtomicBool::new(true);
 static PASSPHRASE_LEN: AtomicUsize = AtomicUsize::new(0);
 static RECREATE_QUEUED: AtomicBool = AtomicBool::new(false);
-/// Displayed ring fraction; eases toward the target every frame so the ring
-/// shrinks smoothly instead of jumping once per second.
 
 struct WindowTarget {
     target: ID2D1HwndRenderTarget,
@@ -662,19 +660,6 @@ fn box_blur_line(line: &mut [u32], scratch: &mut [u32], radius: usize) {
 }
 
 
-// ---------------------------------------------------------------------------
-// Cartoon mascot
-// ---------------------------------------------------------------------------
-
-/// A tiny software rasteriser for the mascot. Shapes are drawn at SS× into a
-/// premultiplied-free ARGB buffer that starts out as the card colour, then the
-/// buffer is down-sampled by StretchBlt (HALFTONE), which gives smooth edges
-/// without any Direct2D dependency.
-
-/// Aurora progress gradient: violet -> fuchsia -> cyan.
-/// True if (px, py) lies inside a rounded rectangle.
-/// Frosted-glass fill: dims the background in a rounded rect, then adds a tint.
-/// Aurora focus halo: a gradient glow band just outside a rounded rect.
 /// Soft radial glow blob for the aurora background.
 unsafe fn draw_glow_blob(
     pixels: &mut [u32],

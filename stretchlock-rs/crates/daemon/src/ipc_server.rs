@@ -82,24 +82,22 @@ fn listener_loop(handler: Arc<dyn RequestHandler>) {
         // Keep a spare instance listening while this connection is served on its
         // own thread so one slow/stalled client cannot block the listener.
         let spare = create_pipe();
+        // SAFETY: `pending` is a valid, connected named-pipe handle owned by
+        // this loop; transferring ownership into `PipeStream` (`std::fs::File`)
+        // makes it `Send` and ensures the handle is closed even if spawn fails.
+        let pipe = unsafe { PipeStream::from_raw_handle(pending.0 as RawHandle) };
         let conn_handler = handler.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("stretchlock-ipc-conn".into())
-            .spawn(move || serve_connection(pending, conn_handler))
+            .spawn(move || serve_connection(pipe, conn_handler))
         {
             log::warn!("Failed to spawn IPC connection thread: {}", err);
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(pending);
-            }
         }
         pending = spare;
     }
 }
 
-fn serve_connection(handle: windows::Win32::Foundation::HANDLE, handler: Arc<dyn RequestHandler>) {
-    // SAFETY: `handle` is a valid, connected named-pipe handle owned by this
-    // function; it is consumed exactly once here.
-    let mut pipe = unsafe { PipeStream::from_raw_handle(handle.0 as RawHandle) };
+fn serve_connection(mut pipe: PipeStream, handler: Arc<dyn RequestHandler>) {
     let exit = loop {
         match read_frame(&mut pipe) {
             Ok(Some(payload)) => {

@@ -648,10 +648,8 @@ pub fn render_selected_lottie(size: u32, t: f32) -> Option<(u32, u32, Vec<u8>)> 
             cached.in_point
         };
         let scale = size as f32 / cached.width as f32;
-        let config = rasterlottie::RenderConfig {
-            scale,
-            ..Default::default()
-        };
+        let mut config = rasterlottie::RenderConfig::default();
+        config.scale = scale;
         let out = cached.prepared.render_frame(frame, config).ok()?;
         // 水平翻转（原始动画朝左，翻转后朝右，与正面贴纸视觉一致）
         let ow = out.width as usize;
