@@ -21,14 +21,25 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn quoted_exe_command() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let path = exe.to_string_lossy().replace('/', "\\");
-    if path.contains('"') {
-        log::warn!("executable path contains a quote; not writing autostart value");
+fn format_run_command(exe: &std::path::Path) -> Option<String> {
+    let raw = exe.to_string_lossy().replace('/', "\\");
+    let path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw
+    };
+    if path.is_empty() || path.contains('"') {
+        log::warn!("executable path is empty or contains a quote; not writing autostart value");
         return None;
     }
     Some(format!("\"{path}\""))
+}
+
+fn quoted_exe_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    format_run_command(&exe)
 }
 
 fn open_run_key(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<HKEY, WIN32_ERROR> {
@@ -112,10 +123,8 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
         }
         Err(status) => return Err(format!("open registry key failed: {status:?}")),
     };
-    // REG_SZ data includes the terminating NUL.
-    let mut data = wide(&command);
-    data.pop();
-    data.push(0);
+    // REG_SZ data includes the terminating NUL (already appended by `wide`).
+    let data = wide(&command);
     let status = unsafe {
         RegSetValueExW(
             key,
@@ -136,5 +145,37 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("RegSetValueExW failed: {status:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn format_run_command_quotes_paths_and_normalizes_separators() {
+        assert_eq!(
+            format_run_command(Path::new(r"C:\Program Files\StretchLock\StretchLock.exe"))
+                .as_deref(),
+            Some(r#""C:\Program Files\StretchLock\StretchLock.exe""#)
+        );
+        assert_eq!(
+            format_run_command(Path::new(r"\\?\C:\Tools\StretchLock.exe")).as_deref(),
+            Some(r#""C:\Tools\StretchLock.exe""#)
+        );
+        assert_eq!(
+            format_run_command(Path::new(r"\\?\UNC\server\share\StretchLock.exe")).as_deref(),
+            Some(r#""\\server\share\StretchLock.exe""#)
+        );
+    }
+
+    #[test]
+    fn format_run_command_rejects_empty_or_embedded_quotes() {
+        assert_eq!(format_run_command(Path::new("")), None);
+        assert_eq!(
+            format_run_command(Path::new(r#"C:\bad"path\StretchLock.exe"#)),
+            None
+        );
     }
 }

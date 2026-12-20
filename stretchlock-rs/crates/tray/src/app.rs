@@ -200,9 +200,17 @@ pub fn save_config(config: &Config) -> std::io::Result<()> {
 }
 
 pub fn run(config: Config) {
-    // The tray Run entry is the source of truth for the checkbox.
+    // Keep the per-user Run entry (`StretchLockTray`) in sync with config,
+    // mirroring how the daemon maintains `StretchLockDaemon`: writes the key on
+    // first run (default true) and refreshes the exe path if the binary moved.
     let mut config = config;
-    config.autostart_tray = autostart::enabled();
+    if let Err(err) = autostart::set_enabled(config.autostart_tray) {
+        log::warn!(
+            "could not sync tray autostart ({}): {err}",
+            config.autostart_tray
+        );
+        config.autostart_tray = autostart::enabled();
+    }
 
     if !ipc::daemon_running() {
         log::info!("daemon not running; trying to start it");
@@ -236,14 +244,21 @@ pub fn run(config: Config) {
         .build(&event_loop)
         .expect("build tray pump window");
 
-    let config = shared.config.lock().unwrap().clone();
-    let tray = match Tray::new(config.enabled, config.autostart_daemon, config.autostart_tray) {
-        Ok(tray) => tray,
-        Err(err) => {
-            log::error!("failed to create tray: {err}");
-            eprintln!("failed to create tray: {err}");
-            std::process::exit(1);
+    crate::tray::allow_taskbar_created_message();
+    let mut last_taskbar = crate::tray::find_taskbar_hwnd();
+    let mut reassert_retries: u8 = 0;
+    let mut tray: Option<Tray> = if last_taskbar.is_some() {
+        let config = shared.config.lock().unwrap().clone();
+        match Tray::new(config.enabled, config.autostart_daemon, config.autostart_tray) {
+            Ok(tray) => Some(tray),
+            Err(err) => {
+                log::warn!("initial tray icon creation failed (will retry): {err}");
+                None
+            }
         }
+    } else {
+        log::info!("taskbar not ready at startup; deferring tray icon creation");
+        None
     };
 
     let mut window: Option<SettingsWindow> = None;
@@ -277,7 +292,9 @@ pub fn run(config: Config) {
                             win.hide();
                         }
                     }
-                    sync_menu(&loop_shared, &tray);
+                    if let Some(t) = tray.as_ref() {
+                        sync_menu(&loop_shared, t);
+                    }
                 }
                 LoopMessage::Ui(UiRequest::Drag(id)) => {
                     if let Some(win) = window.as_mut() {
@@ -308,7 +325,9 @@ pub fn run(config: Config) {
                         win.hide();
                     }
                 }
-                sync_menu(&loop_shared, &tray);
+                if let Some(t) = tray.as_ref() {
+                    sync_menu(&loop_shared, t);
+                }
             }
             Event::LoopDestroyed => {}
             _ => {}
@@ -316,15 +335,52 @@ pub fn run(config: Config) {
 
         if should_exit {
             window = None;
+            tray = None;
             *control_flow = ControlFlow::Exit;
             return;
         }
 
-        // 1Hz tick: tray status line + page status push. The timer is
-        // re-armed after every batch, wake-ups included.
+        // 1Hz tick: ensure tray icon is attached (handles logon before explorer
+        // is ready and explorer.exe restarts), then sync tray status + page.
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();
-            sync_menu(&loop_shared, &tray);
+            let current_taskbar = crate::tray::find_taskbar_hwnd();
+            if let Some(t) = tray.as_ref() {
+                if current_taskbar.is_none() {
+                    last_taskbar = None;
+                    reassert_retries = 0;
+                } else if current_taskbar != last_taskbar {
+                    log::info!(
+                        "taskbar HWND changed (explorer restarted); re-asserting tray icon"
+                    );
+                    last_taskbar = current_taskbar;
+                    reassert_retries = 2;
+                    t.ensure_visible();
+                } else if reassert_retries > 0 {
+                    reassert_retries -= 1;
+                    t.ensure_visible();
+                }
+            } else if current_taskbar.is_some() {
+                let config = loop_shared.config.lock().unwrap().clone();
+                match Tray::new(
+                    config.enabled,
+                    config.autostart_daemon,
+                    config.autostart_tray,
+                ) {
+                    Ok(created) => {
+                        log::info!("tray icon created once taskbar became ready");
+                        last_taskbar = current_taskbar;
+                        tray = Some(created);
+                    }
+                    Err(err) => {
+                        log::warn!("tray icon creation retry failed: {err}");
+                    }
+                }
+            }
+
+            if let Some(t) = tray.as_ref() {
+                sync_menu(&loop_shared, t);
+            }
             if loop_shared.settings_unlocked.load(Ordering::SeqCst) {
                 if let Some(win) = window.as_mut() {
                     win.push(&Downlink::Status(loop_shared.status()));
@@ -335,22 +391,24 @@ pub fn run(config: Config) {
 
         // Tray menu clicks arrive on the global muda channel; drain them
         // on every event batch so clicks feel instant.
-        for action in tray.drain_menu_events() {
-            match action {
-                MenuAction::Command(command) => loop_shared.queue(command),
-                MenuAction::Gated(purpose) => {
-                    loop_shared.settings_unlocked.store(false, Ordering::SeqCst);
-                    loop_shared.request_prompt(purpose);
-                    open_prompt_window(&mut window, event_loop, &loop_shared, purpose);
+        if let Some(t) = tray.as_ref() {
+            for action in t.drain_menu_events() {
+                match action {
+                    MenuAction::Command(command) => loop_shared.queue(command),
+                    MenuAction::Gated(purpose) => {
+                        loop_shared.settings_unlocked.store(false, Ordering::SeqCst);
+                        loop_shared.request_prompt(purpose);
+                        open_prompt_window(&mut window, event_loop, &loop_shared, purpose);
+                    }
                 }
             }
-        }
 
-        // Re-sync tray state whenever worker results bump the version.
-        let version = loop_shared.version.load(Ordering::SeqCst);
-        if version != last_version {
-            last_version = version;
-            sync_menu(&loop_shared, &tray);
+            // Re-sync tray state whenever worker results bump the version.
+            let version = loop_shared.version.load(Ordering::SeqCst);
+            if version != last_version {
+                last_version = version;
+                sync_menu(&loop_shared, t);
+            }
         }
     });
 
@@ -617,10 +675,23 @@ fn handle_command(shared: &Shared, command: Command) {
                 config.set_passphrase(&change.new);
             }
             config.validate();
-            let stored = config.clone();
+            let mut stored = config.clone();
             match ipc::request(Request::UpdateConfig(Box::new(config))) {
                 Ok(Response::Ok) => {
                     log::info!("config updated");
+                    // Sync the tray's own HKCU Run entry when saved from Settings
+                    // (daemon only manages `StretchLockDaemon`).
+                    if let Err(err) = autostart::set_enabled(stored.autostart_tray) {
+                        log::error!("write tray autostart value: {err}");
+                        stored.autostart_tray = autostart::enabled();
+                        if let Err(sync_err) =
+                            ipc::request(Request::UpdateConfig(Box::new(stored.clone())))
+                        {
+                            log::warn!(
+                                "failed to reconcile autostart_tray with daemon: {sync_err}"
+                            );
+                        }
+                    }
                     *shared.config.lock().unwrap() = stored.clone();
                     shared.version.fetch_add(1, Ordering::SeqCst);
                     // Echo the authoritative config back so the page shows
@@ -662,10 +733,15 @@ fn handle_command(shared: &Shared, command: Command) {
         }
         Command::ToggleTrayAutostart(enable) => {
             let mut config = shared.config.lock().unwrap().clone();
-            config.autostart_tray = enable;
             match autostart::set_enabled(enable) {
-                Ok(()) => log::info!("tray autostart -> {enable}"),
-                Err(err) => log::error!("write tray autostart value: {err}"),
+                Ok(()) => {
+                    log::info!("tray autostart -> {enable}");
+                    config.autostart_tray = enable;
+                }
+                Err(err) => {
+                    log::error!("write tray autostart value: {err}");
+                    config.autostart_tray = autostart::enabled();
+                }
             }
             // Keep daemon's in-memory config & config.json in sync.
             if let Err(err) = ipc::request(Request::UpdateConfig(Box::new(config.clone()))) {
@@ -674,7 +750,7 @@ fn handle_command(shared: &Shared, command: Command) {
                     log::error!("save config (autostart_tray): {save_err}");
                 }
             }
-            shared.config.lock().unwrap().autostart_tray = enable;
+            shared.config.lock().unwrap().autostart_tray = config.autostart_tray;
             shared.version.fetch_add(1, Ordering::SeqCst);
             shared.push(Downlink::Config(PageConfig::from(
                 &*shared.config.lock().unwrap(),

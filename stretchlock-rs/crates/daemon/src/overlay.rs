@@ -150,6 +150,7 @@ static WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANIMATE_ENABLED: AtomicBool = AtomicBool::new(true);
 static PASSPHRASE_LEN: AtomicUsize = AtomicUsize::new(0);
+static CAPS_LOCK_ON: AtomicBool = AtomicBool::new(false);
 static RECREATE_QUEUED: AtomicBool = AtomicBool::new(false);
 
 struct WindowTarget {
@@ -212,6 +213,7 @@ pub fn activate() {
 pub fn deactivate() {
     ACTIVE.store(false, Ordering::SeqCst);
     PASSPHRASE_LEN.store(0, Ordering::SeqCst);
+    CAPS_LOCK_ON.store(false, Ordering::SeqCst);
     CONTENT.lock().done = false;
     broadcast(WM_APP_DEACTIVATE);
     *CAPTURE.lock() = None;
@@ -221,6 +223,13 @@ pub fn deactivate() {
 /// typed characters show up immediately instead of waiting for the 1 Hz tick.
 pub fn set_passphrase_len(len: usize) {
     if PASSPHRASE_LEN.swap(len, Ordering::SeqCst) != len {
+        broadcast(WM_APP_UPDATE);
+    }
+}
+
+/// Update the CapsLock indicator shown on the break overlay.
+pub fn set_caps_lock(on: bool) {
+    if CAPS_LOCK_ON.swap(on, Ordering::SeqCst) != on {
         broadcast(WM_APP_UPDATE);
     }
 }
@@ -987,15 +996,26 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         cursor = field.bottom + 6.0 * scale;
+        let caps_on = CAPS_LOCK_ON.load(Ordering::SeqCst);
+        let hint_text: std::borrow::Cow<'_, str> = if caps_on && !content.hint.is_empty() {
+            std::borrow::Cow::Owned(format!("{} · 大写锁定已开启", content.hint))
+        } else {
+            std::borrow::Cow::Borrowed(&content.hint)
+        };
         if let Some(fmt) = text_format(&write, w!("Segoe UI"), 13.0 * scale, DWRITE_FONT_WEIGHT_NORMAL, true, false) {
-            if let Some(h) = solid_brush(&target, 148, 135, 138, 1.0) {
+            let color = if caps_on {
+                solid_brush(&target, 245, 208, 120, 0.95)
+            } else {
+                solid_brush(&target, 148, 135, 138, 1.0)
+            };
+            if let Some(h) = color {
                 let rect = D2D_RECT_F {
                     left: 0.0,
                     top: cursor,
                     right: width as f32,
                     bottom: cursor + 18.0 * scale,
                 };
-                draw_text_d2d(&target, &fmt, &content.hint, &rect, &h);
+                draw_text_d2d(&target, &fmt, &hint_text, &rect, &h);
             }
         }
     } else {

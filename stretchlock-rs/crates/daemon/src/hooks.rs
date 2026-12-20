@@ -142,7 +142,10 @@ struct PassphraseState {
     lshift_down: bool,
     rshift_down: bool,
     shift_down: bool,
-    caps_on: bool,
+    /// Tracks physical CapsLock hold solely to distinguish the initial keydown
+    /// from auto-repeat when predicting the overlay indicator before
+    /// `CallNextHookEx` returns to Windows. Actual letter case always reads the
+    /// live OS `VK_CAPITAL` toggle bit via `GetKeyState`.
     caps_key_down: bool,
     lctrl_down: bool,
     rctrl_down: bool,
@@ -150,6 +153,18 @@ struct PassphraseState {
     ralt_down: bool,
     lwin_down: bool,
     rwin_down: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyHookAction {
+    /// Forward the key event to Windows via `CallNextHookEx`.
+    PassThrough { caps_indicator: Option<bool> },
+    /// Swallow the key event (`LRESULT(1)`).
+    Swallow {
+        passphrase_len: Option<usize>,
+        caps_indicator: Option<bool>,
+        submitted: bool,
+    },
 }
 
 impl PassphraseState {
@@ -161,7 +176,6 @@ impl PassphraseState {
             lshift_down: false,
             rshift_down: false,
             shift_down: false,
-            caps_on: false,
             caps_key_down: false,
             lctrl_down: false,
             rctrl_down: false,
@@ -190,8 +204,7 @@ impl PassphraseState {
         self.lshift_down = down(0xA0);
         self.rshift_down = down(0xA1);
         self.shift_down = false;
-        self.caps_on = unsafe { GetKeyState(0x14) as u16 & 1 != 0 };
-        self.caps_key_down = false;
+        self.caps_key_down = down(0x14);
         self.lctrl_down = down(0xA2);
         self.rctrl_down = down(0xA3);
         self.lalt_down = down(0xA4);
@@ -215,17 +228,6 @@ impl PassphraseState {
                 if !is_down {
                     self.lshift_down = false;
                     self.rshift_down = false;
-                }
-                true
-            }
-            0x14 /* VK_CAPITAL */ => {
-                if is_down {
-                    if !self.caps_key_down {
-                        self.caps_on = !self.caps_on;
-                        self.caps_key_down = true;
-                    }
-                } else {
-                    self.caps_key_down = false;
                 }
                 true
             }
@@ -268,6 +270,117 @@ impl PassphraseState {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn handle_key_event(
+        &mut self,
+        vk: u32,
+        is_down: bool,
+        is_up: bool,
+        os_caps_on: bool,
+    ) -> KeyHookAction {
+        if !is_down && !is_up {
+            return KeyHookAction::Swallow {
+                passphrase_len: None,
+                caps_indicator: None,
+                submitted: false,
+            };
+        }
+
+        // Let VK_CAPITAL pass through to Windows so the OS toggles CapsLock
+        // state and keyboard LED natively. On keydown, GetKeyState still holds
+        // the pre-toggle value until CallNextHookEx returns to the kernel, so
+        // predict the flipped indicator on the initial (non-repeat) keydown
+        // and reconcile with the authoritative OS state on keyup and subsequent
+        // keystrokes. Swallow Ctrl/Alt/Win+CapsLock keydowns so modifier combos
+        // cannot leak, while always forwarding keyup so CapsLock never sticks.
+        if vk == 0x14 /* VK_CAPITAL */ {
+            if is_up {
+                self.caps_key_down = false;
+                return KeyHookAction::PassThrough {
+                    caps_indicator: Some(os_caps_on),
+                };
+            }
+            if self.blocking_modifier_active() {
+                return KeyHookAction::Swallow {
+                    passphrase_len: None,
+                    caps_indicator: None,
+                    submitted: false,
+                };
+            }
+            let indicator = if !self.caps_key_down {
+                self.caps_key_down = true;
+                !os_caps_on
+            } else {
+                os_caps_on
+            };
+            return KeyHookAction::PassThrough {
+                caps_indicator: Some(indicator),
+            };
+        }
+
+        if is_up {
+            self.update_modifier(vk, false);
+            return KeyHookAction::Swallow {
+                passphrase_len: None,
+                caps_indicator: None,
+                submitted: false,
+            };
+        }
+
+        if self.update_modifier(vk, true) || self.blocking_modifier_active() {
+            return KeyHookAction::Swallow {
+                passphrase_len: None,
+                caps_indicator: None,
+                submitted: false,
+            };
+        }
+
+        match vk {
+            // Enter (main or numpad) submits what has been typed so far.
+            0x0D /* VK_RETURN */ => {
+                self.submitted = !self.chars.is_empty();
+                if !self.submitted {
+                    self.chars.clear();
+                }
+                KeyHookAction::Swallow {
+                    passphrase_len: Some(0),
+                    caps_indicator: None,
+                    submitted: true,
+                }
+            }
+            0x08 /* VK_BACK */ => {
+                self.chars.pop();
+                KeyHookAction::Swallow {
+                    passphrase_len: Some(self.chars.len()),
+                    caps_indicator: None,
+                    submitted: false,
+                }
+            }
+            0x1B /* VK_ESCAPE */ | 0x09 /* VK_TAB */ => KeyHookAction::Swallow {
+                passphrase_len: None,
+                caps_indicator: None,
+                submitted: false,
+            },
+            _ => {
+                let passphrase_len = if self.chars.len() < Self::MAX_LEN && !self.submitted {
+                    let shift = self.shift_active();
+                    if let Some(ch) = vk_to_ascii(vk, shift, os_caps_on) {
+                        self.chars.push(ch);
+                        Some(self.chars.len())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                KeyHookAction::Swallow {
+                    passphrase_len,
+                    caps_indicator: Some(os_caps_on),
+                    submitted: false,
+                }
+            }
         }
     }
 }
@@ -346,6 +459,14 @@ fn vk_to_ascii(vk: u32, shift: bool, caps: bool) -> Option<u8> {
     Some(ch)
 }
 
+/// Live OS CapsLock toggle state (`VK_CAPITAL` low-order toggle bit).
+/// Called only on the dedicated message-pumping hook thread (which never owns
+/// the foreground window), where Windows keeps `GetKeyState` synced with the
+/// global toggle bit.
+fn os_caps_lock_on() -> bool {
+    unsafe { GetKeyState(0x14) as u16 & 1 != 0 }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(
     n_code: i32,
     w_param: WPARAM,
@@ -357,74 +478,39 @@ unsafe extern "system" fn keyboard_hook_proc(
     let msg_code = w_param.0 as u32;
     let is_down = msg_code == WM_KEYDOWN || msg_code == WM_SYSKEYDOWN;
     let is_up = msg_code == WM_KEYUP || msg_code == WM_SYSKEYUP;
-    let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
-    let vk = info.vkCode;
-
     if !is_down && !is_up {
         return LRESULT(1);
     }
+    let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+    let vk = info.vkCode;
+    let os_caps_on = os_caps_lock_on();
 
-    // Track modifier & CapsLock transitions explicitly inside the hook so
-    // swallowing keys never freezes Shift/CapsLock state.
-    if is_up {
-        PASSPHRASE_BUFFER.lock().update_modifier(vk, false);
-        return LRESULT(1);
-    }
+    let action = PASSPHRASE_BUFFER
+        .lock()
+        .handle_key_event(vk, is_down, is_up, os_caps_on);
 
-    {
-        let mut state = PASSPHRASE_BUFFER.lock();
-        if state.update_modifier(vk, true) {
-            return LRESULT(1);
-        }
-        if state.blocking_modifier_active() {
-            return LRESULT(1);
-        }
-    }
-
-    match vk {
-        // Enter (main or numpad) submits what has been typed so far.
-        0x0D /* VK_RETURN */ => {
-            {
-                let mut state = PASSPHRASE_BUFFER.lock();
-                state.submitted = !state.chars.is_empty();
-                if !state.submitted {
-                    state.chars.clear();
-                }
+    match action {
+        KeyHookAction::PassThrough { caps_indicator } => {
+            if let Some(on) = caps_indicator {
+                crate::overlay::set_caps_lock(on);
             }
-            crate::overlay::set_passphrase_len(0);
-            notify_passphrase_submitted();
-            LRESULT(1)
+            CallNextHookEx(None, n_code, w_param, l_param)
         }
-        0x08 /* VK_BACK */ => {
-            let len = {
-                let mut state = PASSPHRASE_BUFFER.lock();
-                state.chars.pop();
-                state.chars.len()
-            };
-            crate::overlay::set_passphrase_len(len);
-            LRESULT(1)
-        }
-        0x1B /* VK_ESCAPE */ | 0x09 /* VK_TAB */ => LRESULT(1),
-        _ => {
-            let updated_len = {
-                let mut state = PASSPHRASE_BUFFER.lock();
-                if state.chars.len() < PassphraseState::MAX_LEN && !state.submitted {
-                    let shift = state.shift_active();
-                    let caps = state.caps_on;
-                    if let Some(ch) = vk_to_ascii(vk, shift, caps) {
-                        state.chars.push(ch);
-                        Some(state.chars.len())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(len) = updated_len {
+        KeyHookAction::Swallow {
+            passphrase_len,
+            caps_indicator,
+            submitted,
+        } => {
+            if let Some(on) = caps_indicator {
+                crate::overlay::set_caps_lock(on);
+            }
+            if let Some(len) = passphrase_len {
                 // Instant feedback: the overlay repaints the masked field now
                 // instead of waiting for the next one-second tick.
                 crate::overlay::set_passphrase_len(len);
+            }
+            if submitted {
+                notify_passphrase_submitted();
             }
             LRESULT(1)
         }
@@ -453,6 +539,7 @@ pub fn start_keyboard_capture() -> Option<KeyboardGuard> {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             }
             reset_passphrase_buffer();
+            crate::overlay::set_caps_lock(os_caps_lock_on());
             let hook =
                 unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) };
             let report = match &hook {
@@ -532,23 +619,224 @@ mod tests {
         assert_eq!(vk_to_ascii(0x3B, false, false), None);
     }
 
+    /// Simulate Windows OS handling of a key event: when the hook returns
+    /// `PassThrough` for a non-repeat `VK_CAPITAL` keydown, Windows flips the
+    /// OS CapsLock toggle bit after the hook returns.
+    fn send_key(
+        state: &mut PassphraseState,
+        os_caps: &mut bool,
+        os_caps_down: &mut bool,
+        vk: u32,
+        is_down: bool,
+    ) -> KeyHookAction {
+        let action = state.handle_key_event(vk, is_down, !is_down, *os_caps);
+        if matches!(action, KeyHookAction::PassThrough { .. }) && vk == 0x14 {
+            if is_down {
+                if !*os_caps_down {
+                    *os_caps = !*os_caps;
+                    *os_caps_down = true;
+                }
+            } else {
+                *os_caps_down = false;
+            }
+        }
+        action
+    }
+
+    fn typed_string(state: &PassphraseState) -> String {
+        String::from_utf8(state.chars.clone()).expect("ascii passphrase")
+    }
+
     #[test]
-    fn modifier_state_tracks_shift_and_caps_toggle() {
+    fn capslock_off_before_lock_then_toggled_on_produces_uppercase() {
         let mut s = PassphraseState::new();
-        assert!(!s.shift_active());
-        assert!(s.update_modifier(0xA0, true));
+        let mut os_caps = false;
+        let mut os_caps_down = false;
+
+        // Press CapsLock during lock -> passed through to Windows, indicator flips on.
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(true),
+            }
+        );
+        assert!(os_caps);
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, false),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(true),
+            }
+        );
+
+        // Letters typed now must be uppercase and swallowed.
+        for vk in [0x41, 0x42, 0x43] {
+            assert!(matches!(
+                send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, true),
+                KeyHookAction::Swallow {
+                    passphrase_len: Some(_),
+                    caps_indicator: Some(true),
+                    submitted: false,
+                }
+            ));
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, false);
+        }
+        assert_eq!(typed_string(&s), "ABC");
+    }
+
+    #[test]
+    fn capslock_already_on_before_lock_produces_uppercase_immediately() {
+        let mut s = PassphraseState::new();
+        let mut os_caps = true;
+        let mut os_caps_down = false;
+
+        for vk in [0x55, 0x4E, 0x4C] {
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, true);
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, false);
+        }
+        assert_eq!(typed_string(&s), "UNL");
+    }
+
+    #[test]
+    fn capslock_repeated_toggles_and_key_repeat_stay_in_sync() {
+        let mut s = PassphraseState::new();
+        let mut os_caps = false;
+        let mut os_caps_down = false;
+
+        // Off -> 'a'
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, false);
+
+        // Toggle ON (including key-repeat while held) -> 'A'
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(true),
+            }
+        );
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(true),
+            }
+        );
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, false),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(true),
+            }
+        );
+        assert!(os_caps);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, false);
+
+        // Toggle OFF -> 'a'
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(false),
+            }
+        );
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, false),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(false),
+            }
+        );
+        assert!(!os_caps);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, false);
+
+        // Toggle ON again -> 'A'
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, false);
+        assert!(os_caps);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, false);
+
+        assert_eq!(typed_string(&s), "aAaA");
+    }
+
+    #[test]
+    fn capslock_on_plus_shift_produces_lowercase_letters_and_shifted_symbols() {
+        let mut s = PassphraseState::new();
+        let mut os_caps = true;
+        let mut os_caps_down = false;
+
+        // Hold Left Shift while CapsLock is ON -> letters become lowercase, '1' becomes '!'.
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA0, true);
         assert!(s.shift_active());
-        assert!(s.update_modifier(0xA0, false));
+        for vk in [0x41, 0x42, 0x31] {
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, true);
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, false);
+        }
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA0, false);
         assert!(!s.shift_active());
 
-        // CapsLock toggles once on keydown (repeats ignored) until keyup.
-        assert!(!s.caps_on);
-        assert!(s.update_modifier(0x14, true));
-        assert!(s.caps_on);
-        assert!(s.update_modifier(0x14, true));
-        assert!(s.caps_on);
-        assert!(s.update_modifier(0x14, false));
-        assert!(s.update_modifier(0x14, true));
-        assert!(!s.caps_on);
+        // Hold Right Shift while CapsLock is ON -> 'c' lowercase.
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA1, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x43, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x43, false);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA1, false);
+
+        // Release Shift with CapsLock still ON -> 'D' uppercase, '1' unshifted.
+        for vk in [0x44, 0x31] {
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, true);
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, vk, false);
+        }
+
+        assert_eq!(typed_string(&s), "ab!cD1");
+    }
+
+    #[test]
+    fn blocking_modifiers_swallow_capslock_keydown_and_letters_but_forward_capslock_keyup() {
+        let mut s = PassphraseState::new();
+        let mut os_caps = false;
+        let mut os_caps_down = false;
+
+        // Hold Ctrl: Ctrl+CapsLock keydown and Ctrl+A are swallowed.
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA2, true);
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, true),
+            KeyHookAction::Swallow {
+                passphrase_len: None,
+                caps_indicator: None,
+                submitted: false,
+            }
+        );
+        assert!(!os_caps);
+        // Keyup of VK_CAPITAL still passes through so OS never sees it stuck down.
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x14, false),
+            KeyHookAction::PassThrough {
+                caps_indicator: Some(false),
+            }
+        );
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, false);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0xA2, false);
+        assert_eq!(typed_string(&s), "");
+    }
+
+    #[test]
+    fn backspace_and_enter_submit_passphrase() {
+        let mut s = PassphraseState::new();
+        let mut os_caps = true;
+        let mut os_caps_down = false;
+
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x41, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x42, true);
+        send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x08, true); // backspace removes 'B'
+        assert_eq!(typed_string(&s), "A");
+
+        assert_eq!(
+            send_key(&mut s, &mut os_caps, &mut os_caps_down, 0x0D, true),
+            KeyHookAction::Swallow {
+                passphrase_len: Some(0),
+                caps_indicator: None,
+                submitted: true,
+            }
+        );
+        assert!(s.submitted);
+        assert_eq!(typed_string(&s), "A");
     }
 }

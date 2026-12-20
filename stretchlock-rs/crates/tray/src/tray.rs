@@ -53,8 +53,37 @@ pub fn next_break_text(status: Option<&Status>) -> String {
     }
 }
 
+/// Allow the `TaskbarCreated` broadcast through UIPI so `tray-icon`'s hidden
+/// top-level window receives it even if StretchLock is launched elevated.
+pub fn allow_taskbar_created_message() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilter, RegisterWindowMessageW, MSGFLT_ADD,
+    };
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if msg != 0 {
+            let _ = ChangeWindowMessageFilter(msg, MSGFLT_ADD);
+        }
+    }
+}
+
+/// Return the current `Shell_TrayWnd` (Windows taskbar) HWND, if explorer's
+/// taskbar is up. Used both to avoid failing `TrayIconBuilder::build()` before
+/// explorer finishes starting at logon and to detect explorer restarts.
+pub fn find_taskbar_hwnd() -> Option<isize> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null())
+            .map(|hwnd| hwnd.0 as isize)
+    }
+}
+
 pub struct Tray {
-    _tray: tray_icon::TrayIcon,
+    tray: tray_icon::TrayIcon,
     status_item: MenuItem,
     enable_item: CheckMenuItem,
     daemon_autostart_item: CheckMenuItem,
@@ -112,12 +141,20 @@ impl Tray {
             .build()
             .map_err(|e| format!("build tray icon: {e}"))?;
         Ok(Self {
-            _tray: tray,
+            tray,
             status_item,
             enable_item,
             daemon_autostart_item,
             tray_autostart_item,
         })
+    }
+
+    /// Re-assert the tray icon via `NIM_ADD` (no-op when already registered,
+    /// recovers the icon if `TaskbarCreated` raced with notification-area init).
+    pub fn ensure_visible(&self) {
+        if let Err(err) = self.tray.set_visible(true) {
+            log::warn!("ensure tray icon visible failed: {err}");
+        }
     }
 
     /// Push poller results into the status line and checkbox states.

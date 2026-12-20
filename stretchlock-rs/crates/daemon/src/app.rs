@@ -162,8 +162,9 @@ impl App {
                     if keyboard.is_none() {
                         log::warn!("Keyboard capture unavailable; passphrase override inactive");
                     }
+                } else {
+                    crate::hooks::reset_passphrase_buffer();
                 }
-                crate::hooks::reset_passphrase_buffer();
             }
             log::info!("begin_break hooks ok, activate overlay");
             overlay::activate();
